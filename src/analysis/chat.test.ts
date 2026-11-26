@@ -1,12 +1,11 @@
 /**
  * Unit tests for the report-grounded chat module (src/analysis/chat.ts).
  *
- * Covers the pure helpers only — slash-command rendering and system-prompt
- * construction — so the tests stay hermetic (no provider round-trips).
+ * Covers system-prompt construction without provider round-trips.
  */
 
 import { describe, expect, test } from "bun:test";
-import { buildChatSystemPrompt, runSlashCommand, type ChatContext } from "./chat.ts";
+import { buildChatSystemPrompt, type ChatContext } from "./chat.ts";
 
 const ctx: ChatContext = {
   username: "alice",
@@ -35,37 +34,6 @@ const ctx: ChatContext = {
     socialHandles: [{ platform: "github", handle: "alice-example", url: "https://github.com/alice-example" }],
   },
 };
-
-describe("chat slash commands", () => {
-  test("/help lists the command set", () => {
-    const out = runSlashCommand("/help", ctx) ?? "";
-    expect(out).toContain("/summary");
-    expect(out).toContain("/findings");
-    expect(out).toContain("/identifiers");
-    expect(out).toContain("/exit");
-  });
-
-  test("/summary returns the structured summary", () => {
-    const out = runSlashCommand("/summary", ctx);
-    expect(out).toContain("Seattle-based developer");
-  });
-
-  test("/findings lists categories and confidence", () => {
-    const out = runSlashCommand("/findings", ctx) ?? "";
-    expect(out).toContain("[location]");
-    expect(out).toContain("(high)");
-  });
-
-  test("/identifiers lists emails and handles", () => {
-    const out = runSlashCommand("/identifiers", ctx) ?? "";
-    expect(out).toContain("alice@example.com");
-    expect(out).toContain("github:alice-example");
-  });
-
-  test("unknown slash commands return null", () => {
-    expect(runSlashCommand("/bogus", ctx)).toBeNull();
-  });
-});
 
 describe("buildChatSystemPrompt", () => {
   test("grounds the persona in the report and structured artifacts", () => {

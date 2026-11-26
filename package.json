@@ -1,18 +1,12 @@
 {
   "name": "osint-ai",
   "version": "2.0.0",
-  "description": "OSINT AI CLI — fetch Reddit history, run multi-agent analysis, and optional web enrichment. Pure OpenAI-compatible runtime.",
+  "description": "Local web panel for Reddit history analysis and optional web enrichment.",
   "type": "module",
-  "bin": {
-    "osint-ai": "./src/index.tsx"
-  },
   "scripts": {
-    "start": "bun run src/index.tsx",
-    "osint": "bun run src/index.tsx",
-    "full": "bun run src/index.tsx --full",
-    "chat": "bun run src/index.tsx --chat",
+    "start": "bun run src/web/server.ts",
     "dashboard": "bun run src/web/server.ts",
-    "init-env": "bun run src/index.tsx --init-env",
+    "init-env": "bun -e 'import { ensureEnvExample } from \"./src/runtime/config.ts\"; ensureEnvExample()'",
     "typecheck": "bunx tsc --noEmit",
     "lint": "bun run typecheck",
     "test": "bun test"

@@ -1,7 +1,7 @@
 /**
  * Report-grounded interactive chat ("chat with the verdict").
  *
- * After a scan completes, the operator can open a conversational REPL that
+ * After a scan completes, the operator can open a conversation that
  * answers questions ABOUT the audit report — why a conclusion was drawn, what
  * evidence supports a finding, how to remediate, etc. The assistant is grounded
  * strictly in the report artifacts (narrative content, structured findings,
@@ -12,15 +12,8 @@
  * antigravity). The chat is intentionally tool-free — it reasons over the
  * already-collected evidence rather than re-hunting the web.
  *
- * Entry points:
- *   - startChatRepl(context)  — interactive CLI REPL (after a scan, or with
- *                               --chat <username> to chat about a saved report)
- *   - answerChatTurn(context, history, question) — programmatic one-shot turn
- *                               (used by the web dashboard /api/chat endpoint)
  */
 
-import { createInterface } from "node:readline/promises";
-import { stdin as input, stdout as output } from "node:process";
 import { getLLMClient } from "../runtime/providers/index.ts";
 import { resolveModel } from "../config/models.ts";
 import type { StructuredFindings } from "./findings.ts";
@@ -46,7 +39,6 @@ export interface ChatMessage {
 }
 
 /** Slash commands handled natively in the REPL (no LLM round-trip). */
-const SLASH_COMMANDS = new Set(["/help", "/summary", "/findings", "/identifiers", "/report", "/exit"]);
 
 /** Render the structured findings as a compact block for the system prompt. */
 function renderStructuredBlock(structured?: StructuredFindings): string {
@@ -140,89 +132,4 @@ export async function answerChatTurn(
     model: resolveModel("synthesis"),
     temperature: 0.3,
   });
-}
-
-/** Handle a built-in slash command; returns a printable response or null if unhandled. */
-export function runSlashCommand(cmd: string, ctx: ChatContext): string | null {
-  switch (cmd) {
-    case "/help":
-      return [
-        "Commands:",
-        "  /help         show this help",
-        "  /summary      print the report summary / person brief",
-        "  /findings     list structured findings (categories + confidence)",
-        "  /identifiers  list direct identifiers (emails + handles)",
-        "  /report       print the full report",
-        "  /exit         leave the chat",
-        "",
-        "Otherwise, ask a question about the audit — e.g.",
-        "  \"Why did you conclude the location is Seattle?\"",
-        "  \"Which findings are HIGH confidence and why?\"",
-        "  \"What should I scrub first?\"",
-      ].join("\n");
-    case "/summary": {
-      const brief = ctx.structured?.summary;
-      return brief ? `summary: ${brief}` : "No structured summary available. Try /report.";
-    }
-    case "/findings": {
-      if (!ctx.structured || ctx.structured.findings.length === 0) {
-        return "No structured findings available.";
-      }
-      return ctx.structured.findings
-        .map((f) => `- [${f.category}] (${f.confidence}) ${f.claim}`)
-        .join("\n");
-    }
-    case "/identifiers": {
-      if (!ctx.directIdentifiers) return "No direct identifiers captured.";
-      const emails = ctx.directIdentifiers.emails;
-      const handles = ctx.directIdentifiers.socialHandles.map((h) => `${h.platform}:${h.handle}`);
-      return [
-        emails.length ? `emails: ${emails.join(", ")}` : "emails: none",
-        handles.length ? `socialHandles: ${handles.join(", ")}` : "socialHandles: none",
-      ].join("\n");
-    }
-    case "/report":
-      return ctx.report.slice(0, 60_000) || "(empty report)";
-    default:
-      return null;
-  }
-}
-
-/**
- * Interactive REPL over a completed audit. Exits on /exit, EOF (Ctrl+D), or
- * an empty line. Returns when the user leaves.
- */
-export async function startChatRepl(ctx: ChatContext): Promise<void> {
-  const rl = createInterface({ input, output });
-  const history: ChatMessage[] = [];
-
-  console.log("");
-  console.log(`Chatting about u/${ctx.username} (type /help for commands, /exit to leave)`);
-  console.log("");
-
-  try {
-    while (true) {
-      const line = (await rl.question("> ")).trim();
-      if (!line) continue;
-      if (line === "/exit") break;
-
-      if (line.startsWith("/") && SLASH_COMMANDS.has(line)) {
-        const reply = runSlashCommand(line, ctx);
-        if (reply) console.log(`\n${reply}\n`);
-        continue;
-      }
-
-      history.push({ role: "user", content: line });
-      try {
-        const answer = await answerChatTurn(ctx, history, line);
-        history.push({ role: "assistant", content: answer });
-        console.log(`\n${answer.trim()}\n`);
-      } catch (err: any) {
-        console.error(`\n(chat error: ${err?.message ?? err})\n`);
-        history.pop();
-      }
-    }
-  } finally {
-    rl.close();
-  }
 }

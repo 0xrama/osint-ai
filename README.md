@@ -1,10 +1,10 @@
 # osint-ai
 
-CLI for auditing how much identity information leaks from a Reddit account.
+Local web panel for auditing how much identity information leaks from a Reddit account.
 
 Built after reading ETH Zurich's [*Large-scale online deanonymization with LLMs*](https://arxiv.org/abs/2602.16800), where LLM agents linked pseudonymous Reddit / Hacker News activity to real-world identities by combining small public clues: reused handles, locations, jobs, timezones, writing habits, links, and stale profile references.
 
-This repo turns that idea into a local CLI for security analysts and OSINT investigators. It pulls Reddit history, runs an LLM-assisted analysis, optionally checks the wider web, and writes a report with evidence and confidence levels.
+It pulls Reddit history, runs an LLM-assisted analysis, optionally checks the wider web, and writes a report with evidence and confidence levels.
 
 Use it only for authorized investigations, privacy reviews, red-team work, journalism with an editorial basis, or your own accounts. This is not a toy for doxxing people.
 
@@ -19,7 +19,7 @@ Use it only for authorized investigations, privacy reviews, red-team work, journ
   - emails
   - GitHub / LinkedIn / X / Instagram / HN / Telegram / other profile URLs
 - Optionally uses Firecrawl for web search/scrape enrichment.
-- Can test a candidate real-world identity with `--subject-name` instead of assuming it is true.
+- Can test a candidate real-world identity as a hypothesis instead of assuming it is true.
 - Saves Markdown or JSON reports under `reports/`.
 
 ## What it does not do
@@ -34,7 +34,7 @@ Requires [Bun](https://bun.sh/).
 
 ```bash
 bun install
-bun run src/index.tsx --init-env
+bun run init-env
 ```
 
 Edit `.env.local`.
@@ -66,26 +66,7 @@ FIRECRAWL_API_URL=https://api.firecrawl.dev/v2
 ## Usage
 
 ```bash
-# prompt for username/options
-bun run src/index.tsx
-
-# scan (downloads the archive, then runs the multi-agent analysis)
-bun run src/index.tsx spez
-
-# scan 10 years of Reddit history with web search/scrape enrichment
-bun run src/index.tsx --years 10 --web spez
-
-# test a candidate identity as a hypothesis
-bun run src/index.tsx --subject-name "Jane Doe" --web some_username
-
-# write machine-readable findings
-bun run src/index.tsx --json some_username
-
-# open the web dashboard
-bun run dashboard
-
-# use Claude Code instead of an OpenAI-compatible API
-bun run src/index.tsx --provider claude-code some_username
+bun start
 ```
 
 Reports are written to:
@@ -97,8 +78,7 @@ reports/report_<username>_<timestamp>.json
 
 ## Web dashboard
 
-Run the local dashboard when you want to browse older reports or start a scan
-without living in the terminal:
+Run the local dashboard to browse older reports or start a scan:
 
 ```bash
 bun run dashboard
@@ -107,16 +87,17 @@ bun run dashboard
 It serves `http://localhost:4173` by default. Set `DASHBOARD_PORT` to use a
 different port. The dashboard reads existing files from `reports/`, opens
 Markdown/JSON reports, compares identifier overlap between reports, and launches
-new scans through the same backend pipeline as the CLI.
+new scans through the backend pipeline. Scan options, including provider, model,
+history range, web enrichment, and candidate name, are set in the panel.
 
 ## How a scan runs
 
-Every scan downloads the account's history to local JSONL first (cached in `data/`), filters the corpus, runs separate agents for identity, location, career/education, behavioral signals, and digital footprint, then synthesizes the final report. If the archive download returns nothing, it falls back to a live agent that fetches Reddit history through tools. `--deep` is still accepted but does nothing.
+Every scan downloads the account's history to local JSONL first (cached in `data/`), filters the corpus, runs separate agents for identity, location, career/education, behavioral signals, and digital footprint, then synthesizes the final report. If the archive download returns nothing, it falls back to a live agent that fetches Reddit history through tools.
 
 ## Project layout
 
 ```text
-src/index.tsx              CLI entry point
+src/web/server.ts          web panel and API
 src/reddit/download.ts     Reddit archive downloader
 src/analysis/pipeline.ts   audit orchestration
 src/analysis/deep-analysis.ts

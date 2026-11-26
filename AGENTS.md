@@ -152,7 +152,7 @@ is orientation and connections only:
 
 ```
 src/
-  index.tsx                CLI entry (flags, scan/chat flows)
+  web/server.ts            Web panel entry (scan/chat flows)
   prompts.ts               Top-level analyst prompts (de-anonymization posture)
   types.ts                 Shared types (Candidate, FilteredItem, …)
   config/models.ts         Role→model registry; provider-aware resolution
@@ -251,7 +251,7 @@ run. Keep that order.
 ## Environment
 
 Config lives in `.env.local` (gitignored — never commit it). Regenerate the
-template with `bun run src/index.tsx --init-env`; the template documents every
+template with `bun run init-env`; the template documents every
 variable. The non-obvious parts:
 
 - This dev setup defaults to `LLM_PROVIDER=claude-code` (GLM via local
@@ -267,11 +267,8 @@ variable. The non-obvious parts:
 ## Commands
 
 ```bash
-bun run src/index.tsx -f <username>      # full investigation (web + twitter)
-bun run src/index.tsx -w <username>      # scan with web enrichment (the usual)
-bun run src/index.tsx -w -c <username>   # scan, then chat with the verdict
-bun run src/index.tsx --chat <username>  # chat with the latest saved report
-bun run src/index.tsx --help             # every flag
+bun start                                # start the web panel
+bun run init-env                         # create the environment template
 bun run typecheck                        # gate — must pass
 bun test                                 # gate — unit + eval regression
 ```
