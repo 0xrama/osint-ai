@@ -27,7 +27,7 @@
  */
 
 import type { FilteredItem } from "../types.ts";
-import { normalizeHandleKey } from "./extract.ts";
+import { extractSocialHandles, normalizeHandleKey } from "./extract.ts";
 
 // ── Scoring weights ───────────────────────────────────────────────────────
 
@@ -64,24 +64,17 @@ export function isExhaustive(): boolean {
   return v === "1" || v === "true" || v === "yes";
 }
 
-// ── Direct-identifier patterns (kept in sync with extract.ts) ─────────────
+// ── Direct-identifier patterns ─────────────────────────────────────────────
+// The email shape is scored here; profile handles are detected by THE
+// extractor (extract.ts), not by a private copy of its patterns — a private
+// copy silently drifts (it missed every scheme-less URL and labelled @handle
+// until this was unified), and a corpus item saying "my github is
+// github.com/x" is exactly the high-signal item the boost exists for.
 
 const SCORE_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-const SCORE_HANDLE_RES: RegExp[] = [
-  /https?:\/\/(?:[\w-]+\.)?linkedin\.com\/in\/[A-Za-z0-9_-]+/i,
-  /https?:\/\/(?:www\.|mobile\.)?(?:twitter\.com|x\.com)\/[A-Za-z0-9_]+/i,
-  /https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9][A-Za-z0-9-]{0,38}/i,
-  /https?:\/\/(?:www\.)?youtube\.com\/(?:@|channel\/|user\/|c\/)[A-Za-z0-9_-]+/i,
-  /https?:\/\/(?:www\.)?instagram\.com\/[A-Za-z0-9_.]+/i,
-  /https?:\/\/(?:www\.)?bsky\.app\/profile\/[A-Za-z0-9_.:-]+/i,
-  /https?:\/\/news\.ycombinator\.com\/user\?id=[A-Za-z0-9_-]+/i,
-  /https?:\/\/(?:www\.)?t\.me\/[A-Za-z0-9_]+/i,
-  /https?:\/\/(?:www\.)?gitlab\.com\/[A-Za-z0-9][A-Za-z0-9_-]+/i,
-  /https?:\/\/stackoverflow\.com\/users\/\d+/i,
-];
 
 function hasDirectIdentifier(text: string): boolean {
-  return SCORE_EMAIL_RE.test(text) || SCORE_HANDLE_RES.some((re) => re.test(text));
+  return SCORE_EMAIL_RE.test(text) || extractSocialHandles(text).length > 0;
 }
 
 // ── Keyword newsworthiness (IDF-like weighting over the domain's own list) ──

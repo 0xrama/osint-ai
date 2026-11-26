@@ -158,10 +158,11 @@ function mergeWebSweep(primary: WebSweepResult, extra: WebSweepResult): WebSweep
 	};
 	for (const [owner, entries] of Object.entries(extra.bridgeEvidence ?? {})) {
 		const existing = bridgeEvidence[owner] ?? [];
-		const seenKeys = new Set(existing.map((e) => `${e.url}|${e.target ?? ""}|${e.kind ?? ""}`));
+		const bridgeKey = (e: (typeof entries)[number]) => `${e.url}|${e.target ?? ""}|${e.kind ?? ""}|${e.anchorTarget ?? ""}`;
+		const seenKeys = new Set(existing.map(bridgeKey));
 		const merged = [...existing];
 		for (const e of entries) {
-			const key = `${e.url}|${e.target ?? ""}|${e.kind ?? ""}`;
+			const key = bridgeKey(e);
 			if (seenKeys.has(key)) continue;
 			seenKeys.add(key);
 			merged.push(e);
@@ -735,6 +736,26 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 		]
 		: undefined;
 
+	// ── Identity graph, full build (post-corpus: disclosure edges included) ──
+	// Corroboration uses the graph to distinguish unlinked exact username
+	// matches from observations about the audited account itself.
+	let graphBlock = "";
+	try {
+		identityGraph = buildIdentityGraph({
+			username,
+			webSweep,
+			gitHub,
+			twitter,
+			corpusIdentifiers,
+			corpusTexts: corpusItems,
+		});
+		graphBlock = renderIdentityGraphBlock(identityGraph, username);
+		const subject = identityGraph.persons.find((p) => p.isSubject);
+		log(`[graph] ${identityGraph.persons.length} person entit(ies); subject confidence=${subject?.confidence ?? "n/a"} with ${subject?.handleNodes.length ?? 0} handle(s).`);
+	} catch (err: any) {
+		log(`[graph] Identity graph failed (continuing): ${err?.message ?? err}`);
+	}
+
 	// ── Cross-signal corroboration (deterministic fusion over ALL sources) ──
 	// Runs last. Crucially it receives the CORPUS-ONLY direct set plus the web
 	// sweep and GitHub pass as DISTINCT inputs — so each underlying observation
@@ -749,6 +770,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 			gitHub,
 			twitter,
 			corpusTexts: corpusItems,
+			identityGraph,
 		});
 		const block = renderCorroborationBlock(corroboration);
 		if (block) content = `${content}\n\n---\n${block}`;
@@ -768,26 +790,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 		log(`[corroboration] Failed (continuing without corroboration layer): ${err?.message ?? err}`);
 	}
 
-	// ── Identity graph, full build (post-corpus: disclosure edges included) ──
-	// Fuses rename/cluster/drift/disclosure/email/name edges into person
-	// entities: the subject person (handles + emails + names + confidence) and
-	// the namesake candidates the graph says are NOT the subject.
-	try {
-		identityGraph = buildIdentityGraph({
-			username,
-			webSweep,
-			gitHub,
-			twitter,
-			corpusIdentifiers,
-			corpusTexts: corpusItems,
-		});
-		const block = renderIdentityGraphBlock(identityGraph, username);
-		if (block) content = `${content}\n\n---\n${block}`;
-		const subject = identityGraph.persons.find((p) => p.isSubject);
-		log(`[graph] ${identityGraph.persons.length} person entit(ies); subject confidence=${subject?.confidence ?? "n/a"} with ${subject?.handleNodes.length ?? 0} handle(s).`);
-	} catch (err: any) {
-		log(`[graph] Identity graph failed (continuing): ${err?.message ?? err}`);
-	}
+	if (graphBlock) content = `${content}\n\n---\n${graphBlock}`;
 
 	const json = {
 		username,

@@ -203,12 +203,12 @@ export function buildGitHubDepsFromFixture(
 ): GitHubPassDeps {
   return {
     ghGet: async (url) => {
-      const userMatch = url.match(/\/users\/([^/?]+)/);
-      if (userMatch) {
-        const login = userMatch[1];
-        const profile = profiles[login];
-        return profile ? { status: 200, json: { ...profile, login } } : { status: 404, json: null };
-      }
+      // Route order matters: `/users/<login>/repos` must be matched BEFORE
+      // the bare `/users/<login>` profile route. With the profile route first,
+      // the repo-list request was answered with the profile object, so
+      // fetchCommitAuthors saw a non-array and every commit-author path ran
+      // empty — the eval's collaborator-commit invariant passed vacuously
+      // (no OWNER identities surfaced either).
       const repoMatch = url.match(/\/repos\/([^/]+\/[^/]+)\/commits/);
       if (repoMatch) {
         const repo = repoMatch[1];
@@ -217,9 +217,15 @@ export function buildGitHubDepsFromFixture(
       }
       const userReposMatch = url.match(/\/users\/([^/?]+)\/repos/);
       if (userReposMatch) {
-        const login = userReposMatch[1];
-        const ownedRepos = Object.keys(commits).filter((r) => r.startsWith(`${login}/`));
+        const login = userReposMatch[1].toLowerCase();
+        const ownedRepos = Object.keys(commits).filter((r) => r.toLowerCase().startsWith(`${login}/`));
         return { status: 200, json: ownedRepos.map((full_name) => ({ full_name })) };
+      }
+      const userMatch = url.match(/\/users\/([^/?]+)/);
+      if (userMatch) {
+        const login = userMatch[1];
+        const profile = profiles[login];
+        return profile ? { status: 200, json: { ...profile, login } } : { status: 404, json: null };
       }
       return { status: 404, json: null };
     },
@@ -390,7 +396,7 @@ export function renderGitHubContextForPrompt(result: GitHubPassResult, auditedUs
 
   const lines: string[] = [];
   lines.push("=== GITHUB IDENTITY PASS (GROUND TRUTH — from the GitHub REST API, no LLM) ===");
-  lines.push("These profile fields and commit-author identities come straight from GitHub's API. Treat them as verified facts about the corresponding handle. Use real names/emails to drive further web searches (e.g. \"<name>\" <city>), attribute in Identity Resolution, and reconcile with the Reddit evidence.");
+  lines.push("These profile fields and commit-author identities come straight from GitHub's API. They are observations about the GitHub account. Attribute them to the Reddit user only when independent evidence connects the accounts.");
   lines.push("");
   for (const id of withLeaks) {
     lines.push(`- GitHub ${id.url}`);
@@ -403,7 +409,7 @@ export function renderGitHubContextForPrompt(result: GitHubPassResult, auditedUs
       const isBridge = auditedUsername && id.twitterUsername.toLowerCase() === auditedUsername.toLowerCase();
       lines.push(`    linked X/Twitter: @${id.twitterUsername}`);
       if (isBridge && id.login.toLowerCase() !== auditedUsername.toLowerCase()) {
-        lines.push(`    **BRIDGE SIGNAL**: This GitHub account (${id.login}) links to @${id.twitterUsername}, which matches the audited Reddit username. This confirms ${id.login} is the same person as u/${auditedUsername} \u2014 they renamed their handle from ${id.twitterUsername} to ${id.login} on GitHub. Search for \`${id.login}\` on Instagram, YouTube, TikTok, and other platforms to find their current profiles.`);
+        lines.push(`    USERNAME MATCH: This GitHub account (${id.login}) links to @${id.twitterUsername}, which matches the audited Reddit username. The linked X account's username is a match, not evidence by itself that either account belongs to the Reddit user.`);
       }
     }
     for (const ca of id.commitAuthors.slice(0, 4)) {

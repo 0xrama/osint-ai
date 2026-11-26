@@ -9,6 +9,18 @@
  * non-negotiable cross-platform keys for identity resolution.
  *
  * Adapted from the defensive "deanonymizer" reference project's regex pass.
+ *
+ * Two forms beyond full URLs are extracted, because they are how people
+ * actually write on bios, posts and link-in-bio pages:
+ *   - scheme-less profile URLs ("GitHub: github.com/foo") — canonicalized to
+ *     https:// when matched without a scheme;
+ *   - labelled bare @-handles ("Twitter: @foo", "IG @foo", "tg: @foo") — the
+ *     label is what makes the platform unambiguous; a bare "@foo" is NOT
+ *     extracted (it could be any platform).
+ *
+ * This module also owns the ONE definition of a standalone handle mention
+ * (`mentionsHandleToken`), shared by every deterministic layer that needs to
+ * ask "does this text mention this handle as a token?".
  */
 
 export interface SocialHandle {
@@ -34,6 +46,77 @@ export function normalizeHandleKey(handle: string): string {
   return handle.replace(/^@/, "").toLowerCase().replace(/[._-]+/g, "");
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Canonical standalone-token mention test — the ONE definition shared by
+ * every deterministic layer that asks "does this text mention this handle?"
+ * (sweep bridges, the identity graph's disclosure edges, corroboration's
+ * corpus-mention join, the Twitter alt-account bio triage).
+ *
+ * It used to be copied per module with three different character classes, so
+ * the layers disagreed about what a mention IS: the sweep's copy missed
+ * `@handle` (it excluded `@` as the preceding char, contradicting its own
+ * docstring) while accepting URL fragments (`/handle/i/`, `id=handle`) and
+ * neighbouring handles (`old-handle`, `handle-01` merely naming themselves on
+ * their own pages) — each of which manufactured a 0.8-confidence bridge.
+ *
+ * A mention is the handle with:
+ *   BEFORE: start of text, or one char that is neither a word char nor a URL /
+ *           handle-structure char. A standalone `@` or `u/` prefix is allowed;
+ *           embedded email and URL fragments are not.
+ *   AFTER:  not a word char (rejects `handle1`, `handle_x`), and not `.`/`-`
+ *           followed by a word char (rejects `handle-01`, `handle.dev` — a
+ *           DIFFERENT handle that merely starts with this one). `handle's`,
+ *           `handle)`, `handle.` still match.
+ *
+ * URL fragments are therefore never mentions. A link to a profile is a
+ * different, URL-shaped signal and is detected by URL shape instead (see the
+ * sweep's profile-link bridges).
+ */
+export function handleTokenSource(handle: string): string {
+  const escaped = escapeRegExp(handle.replace(/^@/, ""));
+  return `(^|[^\\w/@=&?.\\-])(@|u/)?(${escaped})(?![\\w/@=&?]|[.\\-]\\w)`;
+}
+
+/**
+ * Char index of the first standalone-token mention of `handle` in `text`, or
+ * -1 when absent. Case-insensitive. Returns the index of the handle itself (not
+ * of the boundary char or the `u/` prefix) so callers can snippet around it.
+ */
+export function findHandleToken(text: string, handle: string): number {
+  if (!text || !handle.replace(/^@/, "")) return -1;
+  const m = new RegExp(handleTokenSource(handle), "i").exec(text);
+  if (!m) return -1;
+  return m.index + m[1].length + (m[2]?.length ?? 0);
+}
+
+/** Boolean form of findHandleToken. */
+export function mentionsHandleToken(text: string, handle: string): boolean {
+  return findHandleToken(text, handle) >= 0;
+}
+
+/**
+ * Optional URL scheme. `https?://` when the author wrote one; a scheme-less
+ * profile URL ("github.com/foo") is matched too and canonicalized to https://
+ * by the extractor. People write the bare form far more often than the full
+ * URL in bios, Reddit posts and link-in-bio pages, and every downstream layer
+ * (sweep ranking, GitHub/Twitter pass seeds, the identity graph, corroboration)
+ * is seeded from what this extractor recovers.
+ */
+const SCHEME = "(?:https?:\\/\\/)?";
+
+/**
+ * Trailing boundary for a handle captured from a URL: the next char must not
+ * be a word char, and must not be `.`/`-` followed by a word char. Without
+ * this, `github.com/fixtureveil.dev` truncated to the handle `fixtureveil`
+ * and `x.com/foo-bar` to `foo` — false handles from any URL whose path
+ * continues past the platform's handle alphabet.
+ */
+const TRAIL = "(?!\\w|[.\\-]\\w)";
+
 const SOCIAL_PATTERNS: Array<{
   platform: string;
   pattern: RegExp;
@@ -41,67 +124,127 @@ const SOCIAL_PATTERNS: Array<{
 }> = [
   {
     platform: "linkedin",
-    pattern: /https?:\/\/(?:[\w-]+\.)?linkedin\.com\/in\/([A-Za-z0-9_-]+)/gi,
+    pattern: new RegExp(
+      `${SCHEME}(?:[\\w-]+\\.)?linkedin\\.com/in/([A-Za-z0-9_-]+)${TRAIL}`,
+      "gi",
+    ),
   },
   {
     platform: "x",
-    pattern:
-      /https?:\/\/(?:www\.|mobile\.)?(?:twitter\.com|x\.com)\/([A-Za-z0-9_]+)(?=\b|\/|$)/gi,
+    pattern: new RegExp(
+      `${SCHEME}(?:www\\.|mobile\\.)?(?:twitter\\.com|x\\.com)/([A-Za-z0-9_]+)${TRAIL}`,
+      "gi",
+    ),
     reject:
       /^(home|search|explore|intent|share|hashtag|notifications|messages|settings|i|compose|login|signup|tos|privacy|about)$/i,
   },
   {
     platform: "github",
-    pattern:
-      /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9][A-Za-z0-9-]{0,38})(?=\b|\/|$)/gi,
+    pattern: new RegExp(
+      `${SCHEME}(?:www\\.)?github\\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})${TRAIL}`,
+      "gi",
+    ),
     reject:
       /^(issues|pull|search|trending|marketplace|orgs|topics|collections|notifications|settings|new|features|pricing|enterprise|sponsors|readme|about|contact|login|join|signup|security|nonprofit|customer-stories|events|codespaces|copilot)$/i,
   },
   {
     platform: "youtube",
-    pattern:
-      /https?:\/\/(?:www\.)?youtube\.com\/(?:@|channel\/|user\/|c\/)([A-Za-z0-9_-]+)/gi,
+    pattern: new RegExp(
+      `${SCHEME}(?:www\\.)?youtube\\.com/(?:@|channel/|user/|c/)([A-Za-z0-9_-]+)${TRAIL}`,
+      "gi",
+    ),
   },
   {
     platform: "instagram",
-    pattern:
-      /https?:\/\/(?:www\.)?instagram\.com\/([A-Za-z0-9_.]+)(?=\b|\/|$)/gi,
+    pattern: new RegExp(
+      `${SCHEME}(?:www\\.)?instagram\\.com/([A-Za-z0-9_.]+)${TRAIL}`,
+      "gi",
+    ),
     reject: /^(p|reel|tv|accounts|explore|stories|about|developer)$/i,
   },
   {
     platform: "bluesky",
-    pattern: /https?:\/\/(?:www\.)?bsky\.app\/profile\/([A-Za-z0-9_.:-]+)/gi,
+    pattern: new RegExp(`${SCHEME}(?:www\\.)?bsky\\.app/profile/([A-Za-z0-9_.:-]+)${TRAIL}`, "gi"),
   },
   {
     platform: "reddit",
-    pattern:
-      /https?:\/\/(?:www\.|old\.)?reddit\.com\/(?:u|user)\/([A-Za-z0-9_-]+)/gi,
+    pattern: new RegExp(
+      `${SCHEME}(?:www\\.|old\\.)?reddit\\.com/(?:u|user)/([A-Za-z0-9_-]+)${TRAIL}`,
+      "gi",
+    ),
   },
   {
     platform: "hackernews",
-    pattern: /https?:\/\/news\.ycombinator\.com\/user\?id=([A-Za-z0-9_-]+)/gi,
+    pattern: new RegExp(`${SCHEME}news\\.ycombinator\\.com/user\\?id=([A-Za-z0-9_-]+)${TRAIL}`, "gi"),
   },
   {
     platform: "telegram",
-    pattern: /https?:\/\/(?:www\.)?t\.me\/([A-Za-z0-9_]+)/gi,
+    pattern: new RegExp(`${SCHEME}(?:www\\.)?t\\.me/([A-Za-z0-9_]+)${TRAIL}`, "gi"),
     reject: /^(joinchat|s)$/i,
   },
   {
     platform: "gitlab",
-    pattern:
-      /https?:\/\/(?:www\.)?gitlab\.com\/([A-Za-z0-9][A-Za-z0-9_-]+)(?=\b|\/|$)/gi,
+    pattern: new RegExp(
+      `${SCHEME}(?:www\\.)?gitlab\\.com/([A-Za-z0-9][A-Za-z0-9_-]+)${TRAIL}`,
+      "gi",
+    ),
     reject: /^(explore|help|users|projects|search|public|dashboard|admin)$/i,
   },
   {
     platform: "stackoverflow",
-    pattern: /https?:\/\/stackoverflow\.com\/users\/(\d+)/gi,
+    pattern: new RegExp(`${SCHEME}stackoverflow\\.com/users/(\\d+)${TRAIL}`, "gi"),
   },
   {
     platform: "mastodon",
-    pattern:
-      /https?:\/\/(mastodon\.[a-z.]+|mstdn\.[a-z.]+|fosstodon\.org|hachyderm\.io|infosec\.exchange)\/@([A-Za-z0-9_]+)/gi,
+    pattern: new RegExp(
+      `${SCHEME}(mastodon\\.[a-z.]+|mstdn\\.[a-z.]+|fosstodon\\.org|hachyderm\\.io|infosec\\.exchange)/@([A-Za-z0-9_]+)${TRAIL}`,
+      "gi",
+    ),
   },
 ];
+
+/**
+ * Left boundary for a profile URL match: a host glued to a word char or a
+ * URL/handle-structure char is part of a LONGER token, not a profile URL.
+ * Rejects `notgithub.com/x`, `user@x.com/y`, `pkg.github.io/x`,
+ * `path/github.com/x` — all of which become reachable once the scheme is
+ * optional.
+ */
+const URL_LEFT_BOUNDARY_RE = /[\w.@:/\\-]/;
+
+/**
+ * Labelled bare @-handles: `Twitter: @foo`, `IG @foo`, `telegram - @foo`,
+ * `(twitter) @foo`. The label is what disambiguates the platform — a bare
+ * `@foo` is deliberately NOT extracted. Limited to platforms that already have
+ * a URL pattern above (so every platform the extractor reads is also one the
+ * sweep searches and scrapes).
+ */
+const LABELLED_AT_RE =
+  /\b(twitter|instagram|insta|ig|github|telegram|tg)\b[^\S\r\n]*(?:[:=\-\u2013>]|\bis\b|\bat\b)?[^\S\r\n]*\(?[^\S\r\n]*@([A-Za-z0-9_.-]+)(?![\w@.-])/gi;
+
+const AT_HANDLE_SHAPE: Record<string, RegExp> = {
+  x: /^[A-Za-z0-9_]{1,15}$/,
+  instagram: /^[A-Za-z0-9_.]{1,30}$/,
+  github: /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/,
+  telegram: /^[A-Za-z0-9_]{1,32}$/,
+};
+
+const AT_LABEL_PLATFORM: Record<string, string> = {
+  twitter: "x",
+  instagram: "instagram",
+  insta: "instagram",
+  ig: "instagram",
+  github: "github",
+  telegram: "telegram",
+  tg: "telegram",
+};
+
+const PROFILE_URL: Record<string, (handle: string) => string> = {
+  x: (h) => `https://x.com/${h}`,
+  instagram: (h) => `https://instagram.com/${h}`,
+  github: (h) => `https://github.com/${h}`,
+  telegram: (h) => `https://t.me/${h}`,
+};
 
 /** Replace common email obfuscation patterns with the canonical form. */
 export function deobfuscateEmails(input: string): string {
@@ -131,24 +274,51 @@ export function extractEmails(text: string): string[] {
   return [...out];
 }
 
-/** Pull cross-platform social handles from URLs in `text`. */
+/** Pull cross-platform social handles from profile URLs (with or without a
+ *  scheme) and labelled `@handle` mentions in `text`. */
 export function extractSocialHandles(text: string): SocialHandle[] {
   if (!text) return [];
   const seen = new Set<string>();
   const out: SocialHandle[] = [];
+
+  const push = (platform: string, handle: string, url: string): void => {
+    const key = `${platform}:${handle.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ platform, handle, url });
+  };
+
   for (const { platform, pattern, reject } of SOCIAL_PATTERNS) {
     // `matchAll` advances lastIndex on global regexes, so reset before reuse.
     pattern.lastIndex = 0;
     for (const m of text.matchAll(pattern)) {
+      if (m.index > 0 && URL_LEFT_BOUNDARY_RE.test(text[m.index - 1])) continue;
       const baseHandle = platform === "mastodon" ? m[2] : m[1];
-      const handle = platform === "mastodon" ? `${m[2]}@${m[1]}` : m[1];
-      if (reject?.test(baseHandle)) continue;
-      const key = `${platform}:${handle.toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ platform, handle, url: m[0] });
+      const raw = m[0];
+      const schemeless = !/^https?:\/\//i.test(raw);
+      // In prose a URL often ends a sentence ("find me on instagram.com/foo.")
+      // — drop the sentence punctuation. Full-URL matches are untouched.
+      const cleaned = schemeless ? baseHandle.replace(/\.+$/, "") : baseHandle;
+      const handle = platform === "mastodon" ? `${cleaned}@${m[1]}` : cleaned;
+      if (!cleaned || reject?.test(cleaned)) continue;
+      // A scheme-less match is the same profile as its https form — store the
+      // canonical URL so downstream evidence is clickable and comparable.
+      const url = schemeless ? `https://${raw.slice(0, raw.length - (baseHandle.length - cleaned.length))}` : raw;
+      push(platform, handle, url);
     }
   }
+
+  const rejectByPlatform = new Map(
+    SOCIAL_PATTERNS.filter((p) => p.reject).map((p) => [p.platform, p.reject!]),
+  );
+  LABELLED_AT_RE.lastIndex = 0;
+  for (const m of text.matchAll(LABELLED_AT_RE)) {
+    const platform = AT_LABEL_PLATFORM[m[1].toLowerCase()];
+    const handle = m[2].replace(/\.+$/, "");
+    if (!AT_HANDLE_SHAPE[platform].test(handle) || rejectByPlatform.get(platform)?.test(handle)) continue;
+    push(platform, handle, PROFILE_URL[platform](handle));
+  }
+
   return out;
 }
 

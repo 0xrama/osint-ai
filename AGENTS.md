@@ -51,8 +51,8 @@ highest-value catch.
 
 - **Bridge** — a page owned by handle B that mentions the audited username A
   (A ≠ B): the signature of a *stale cross-reference* left behind by a handle
-  rename. The page owner is the subject's **current identity** — the single
-  strongest attribution lead, and the highest-priority search seed. Handle
+  rename. The page owner is a candidate for the current account, not an
+  attribution without corroborating evidence. Handle
   tiers: `bridge` > `cross-platform cluster` > `username match` > `single`.
   Mention detection is word-boundary token matching, never raw substring, so
   URL fragments (`/handle/i/...`) can't false-positive. Every bridge carries a
@@ -62,9 +62,10 @@ highest-value catch.
   LOW-confidence one-way third-party mention may be ambient namesake noise.
 - **Anchor-rename bridge** — a link whose visible text is the old handle but
   whose target is a different profile root (`[old](https://x.com/new)`).
-  Direction is unambiguous (label = old, target = new): entries carry
-  `kind: "anchor-rename"` + `anchorTarget`, and the target joins the
-  bridge-owner seeds even when the page belongs to a third party.
+  Link direction is unambiguous (label → target), but common ownership is
+  not. Entries carry `kind: "anchor-rename"` + `anchorTarget`. The linked
+  account, not the publisher, is the candidate. One link is not reciprocal
+  evidence of its own reverse.
 - **Deterministic layer** — an LLM-independent pass that captures a
   high-value signal *every* run, countering synthesis-agent variance:
   `extract.ts` (regex emails + 12-platform handles), `web-sweep.ts` (snowball
@@ -113,12 +114,11 @@ highest-value catch.
 - **Person entity / namesake** — `identity-graph.ts` fuses the edge types
   above (rename, anchor-rename, drift, cluster, disclosure, email-of,
   name-of) into **person entities**. The entity containing the audited
-  username plus its bridge owners is the *subject person*; every other
-  multi-platform entity is a **namesake** — same string, provably a different
-  person. Synthesis is instructed to never attribute namesake activity to
-  the subject, and the report carries the graph as an `## Identity Graph`
-  block. Existence probes and archive snapshots are *leads* in the same
-  spirit: existence ≠ same person.
+  username is the *subject person*; separate components are unlinked
+  candidates, not proof of different ownership. The audited Reddit node
+  stays separate from exact off-Reddit username matches absent linking
+  evidence. Shared names and email local-part matches do not merge
+  components. Existence and archive hits remain leads, not ownership proof.
 
 ## LLM backends (the unusual part)
 
@@ -212,8 +212,9 @@ receives the compact leads digest) → synthesis agent (all deterministic leads
 injected as ground truth; web tools when available) → corpus + model-mentioned
 identifier extraction → structured-findings JSON pass → deterministic age
 estimate over the report's own claims → report → **corroboration LAST**
-(fuses every domain, reconciles risk, emits the verdict) → full identity
-graph (disclosure edges included) rendered into the report.
+(fuses every domain, reconciles risk, emits the verdict). The full graph
+(disclosure edges included) is built just before corroboration and rendered
+after it.
 
 Deterministic passes run *before* analysis so the LLM reasons about the leads
 as ground truth instead of re-discovering them non-deterministically every
@@ -314,7 +315,10 @@ consolidation accounts: 20–40 min (the `claude -p` cold-start dominates);
    domain (`IdentifierCollections`: corpus / web / github / twitter /
    modelMentioned) and merged only for display; corroboration consumes the
    separated collections. Merging them before `computeCorroboration`
-   resurrects the double-count bug. Model-mentioned identifiers are
+   resurrects the double-count bug. Scrape/API reads of the same GitHub or X
+   profile are also deduplicated for overlapping fields. Unlinked GitHub/X
+   username matches remain leads and do not score as subject observations.
+   Model-mentioned identifiers are
    quarantined as unverified — they never count as an independent source.
 8. **A flaky provider must never abort a run.** `claude -p` has no
    `response_format: json_object`, so `findings.ts` carries

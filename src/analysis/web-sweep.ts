@@ -41,6 +41,8 @@ import {
   extractDirectIdentifiers,
   extractEmails,
   extractSocialHandles,
+  handleTokenSource,
+  mentionsHandleToken,
   normalizeHandleKey,
   type DirectIdentifiers,
 } from "./extract.ts";
@@ -49,14 +51,16 @@ import { followWebsite } from "./site-follower.ts";
 
 /** One stale-cross-reference edge: the page at `url` (owned by the bridge
  * owner this entry is keyed under) mentions `target` (the old/known handle).
- * `kind: "anchor-rename"` = the visible link text is the old handle but the
- * link TARGET (`anchorTarget`) is a different profile root. `confidence` and
+ * `kind` is absent for a standalone-token mention; `kind: "anchor-rename"` =
+ * the visible link text is the old handle but the link TARGET (`anchorTarget`)
+ * is a different profile root; `kind: "profile-link"` = the page links to the
+ * old handle's own profile (`snippet` = that URL). `confidence` and
  * `reciprocal` are filled by the sweep's final enrichment pass. */
 export interface BridgeEvidenceEntry {
   url: string;
   snippet: string;
   target?: string;
-  kind?: "anchor-rename";
+  kind?: "anchor-rename" | "profile-link";
   anchorTarget?: string;
   /** Deterministic 0..1 strength score (see scoreBridgeEntry). */
   confidence?: number;
@@ -107,7 +111,7 @@ export interface WebSweepResult {
   bridgeEvidence?: Record<string, BridgeEvidenceEntry[]>;
   /** Handles/emails that seeded expansion rounds (the snowball trail). */
   snowballSeeds?: string[];
-  /** Bridge owner handles: the CURRENT identity discovered via stale
+  /** Bridge lead handles: account candidates discovered via stale
    * cross-references (e.g. github.com/fixturenew links back to fixtureveil → fixturenew
    * is the bridge owner). These are the highest-priority handles for further
    * investigation (GitHub pass, cross-platform search). */
@@ -203,33 +207,23 @@ function mentionsSeed(
 }
 
 /** Extract up to N short snippets of `text` surrounding each occurrence of
- * `username` (case-insensitive). Uses a WORD-BOUNDARY token match (not a raw
- * substring) so boilerplate URL fragments like `/fixtureveil/i/...` or `id=fixtureveil`
- * don't trigger false bridge detections — only visible, standalone references
- * (badges, inline text, @-mentions) count as a stale-badge signal. */
-function extractMentions(text: string, username: string, max = 3): string[] {
-  // Match username as a token: preceded by non-alphanumeric-or-@ (start, space,
-  // @, quotes, brackets, slash, pipe) and not followed by alphanumeric. This
-  // rejects `/fixtureveil/i/`, `?id=fixtureveilx`, etc., but keeps `@fixtureveil`, `[fixtureveil]`,
-  // `( fixtureveil )`, `"fixtureveil"`, ` fixtureveil `.
-  const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(^|[^\\w@])(${escaped})(?![\\w])`, "gi");
+ * `handle` as a STANDALONE TOKEN (canonical rule: handleTokenSource — `@handle`
+ * and `u/handle` count; URL fragments (`/handle/i/`, `id=handle`) and
+ * neighbouring handles (`old-handle`, `handle-01`) do not). Only visible,
+ * standalone references (badges, inline text, @-mentions) are a stale-badge
+ * signal; links to a profile are detected separately, by URL shape. */
+function extractMentions(text: string, handle: string, max = 3): string[] {
+  const re = new RegExp(handleTokenSource(handle), "gi");
   const out: string[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null && out.length < max) {
-    const matchIdx = m.index + m[1].length;
+    const matchIdx = m.index + m[1].length + (m[2]?.length ?? 0);
     const start = Math.max(0, matchIdx - 60);
-    const end = Math.min(text.length, matchIdx + username.length + 60);
+    const end = Math.min(text.length, matchIdx + handle.length + 60);
     const snippet = text.slice(start, end).replace(/\s+/g, " ").trim();
     out.push(start > 0 ? `…${snippet}…` : snippet);
   }
   return out;
-}
-
-/** Word-boundary mention test over a link's VISIBLE LABEL only. */
-function mentionInLabel(label: string, handle: string): boolean {
-  const escaped = handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(^|[^\\w@])(${escaped})(?![\\w])`, "i").test(label);
 }
 
 /**
@@ -250,11 +244,12 @@ function extractAnchorBridges(
   for (const m of text.matchAll(linkRe)) {
     const label = m[1].trim();
     const href = m[2].trim();
-    const targetHandle = profileRootHandle(href);
+    const targetHandle = linkedProfileHandle(href);
     if (!targetHandle) continue;
     for (const h of knownHandles) {
       if (!h || normalizeHandleKey(targetHandle) === normalizeHandleKey(h)) continue;
-      if (mentionInLabel(label, h)) {
+      // Token test over the link's VISIBLE LABEL only.
+      if (mentionsHandleToken(label, h)) {
         out.push({ target: h, anchorTarget: targetHandle, snippet: `[${label}](${href})` });
         break; // one label can be at most one rename edge
       }
@@ -262,6 +257,104 @@ function extractAnchorBridges(
     if (out.length >= 4) break;
   }
   return out;
+}
+
+/** Content URLs and synthetic URLs made from labelled @mentions are not profile links. */
+function linkedProfileHandle(url: string): string | null {
+  const handles = extractSocialHandles(url);
+  if (handles.length !== 1) return null;
+  const h = handles[0];
+  const root = h.platform === "reddit"
+    ? /^https?:\/\/(?:www\.|old\.)?reddit\.com\/(?:u|user)\/([\w-]+)\/?(?:[?#].*)?$/i.exec(url)?.[1]
+    : profileRootHandle(url);
+  if (h.platform === "mastodon") return root === h.handle.split("@")[0] ? h.handle : null;
+  return root?.toLowerCase() === h.handle.toLowerCase() ? h.handle : null;
+}
+
+/**
+ * Every bridge edge on ONE scraped page, for ALL known handles — the single
+ * implementation behind both detection points (at scrape time, and the final
+ * pass that re-checks round-1 pages against handles discovered in round 2).
+ * Three signal shapes:
+ *   1. token mention  — the handle appears as a standalone token (canonical
+ *                       rule in extract.ts; `@handle` counts, URL fragments
+ *                       and neighbouring handles do not);
+ *   2. anchor-rename  — `[old](https://x.com/new)`: visible text is a known
+ *                       handle, target is a different profile root. Direction
+ *                       is unambiguous, so it is the strongest form;
+ *   3. profile-link   — a link to a known handle's OWN profile (`Old account:
+ *                       https://x.com/old`). Detected by URL SHAPE (the
+ *                       extractor's per-platform patterns and reject lists),
+ *                       never by substring, so `r/<handle>/` subreddits and
+ *                       `/<handle>/i/` gallery paths cannot fire. Skipped
+ *                       when the same page already token-mentions the handle
+ *                       (the stronger form of the same evidence).
+ * An owner never bridges to itself. Pure: same page → same entries.
+ */
+function detectBridgesOnPage(
+  pageUrl: string,
+  text: string,
+  ownerHandle: string,
+  knownHandles: string[],
+): BridgeEvidenceEntry[] {
+  const ownerNorm = normalizeHandleKey(ownerHandle);
+  const targets = knownHandles.filter((h) => h && normalizeHandleKey(h) !== ownerNorm);
+  const out: BridgeEvidenceEntry[] = [];
+
+  const anchors = extractAnchorBridges(text, knownHandles);
+  // Do not attribute the publisher just because an anchor label appears on
+  // their page. That observation already belongs to the linked account lead.
+  const visibleText = anchors.reduce((body, a) => body.replaceAll(a.snippet, " "), text);
+  for (const h of targets) {
+    const mentions = extractMentions(visibleText, h);
+    if (mentions.length > 0) out.push({ url: pageUrl, snippet: mentions[0], target: h });
+  }
+  for (const ab of anchors) {
+    out.push({
+      url: pageUrl,
+      snippet: ab.snippet,
+      target: ab.target,
+      kind: "anchor-rename",
+      anchorTarget: ab.anchorTarget,
+    });
+  }
+  for (const match of text.matchAll(/(^|[\s<(\[])(?:((?:https?:\/\/)?[\w.-]+\.[a-z]{2,}\/[^\s<>"')\]]+))/gi)) {
+    const raw = match[2].replace(/[.,;!?]+$/, "");
+    const url = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    const linked = linkedProfileHandle(url);
+    const h = linked && targets.find((k) => k.toLowerCase() === linked.toLowerCase());
+    if (!h || out.some((e) => e.target === h)) continue;
+    out.push({ url: pageUrl, snippet: url, target: h, kind: "profile-link" });
+  }
+  return out;
+}
+
+/**
+ * Merge a page's detected entries into the evidence map — deduped by page +
+ * target + kind, so re-checking a page with a grown known-handle set never
+ * duplicates an edge — and mirror token-mention snippets into the candidate's
+ * `usernameMentions` (capped at 4). Returns the entries actually added.
+ */
+function mergeBridgeEvidence(
+  bridgeEvidence: Map<string, BridgeEvidenceEntry[]>,
+  c: CandidateProfile,
+  entries: BridgeEvidenceEntry[],
+): BridgeEvidenceEntry[] {
+  if (!c.ownerHandle || entries.length === 0) return [];
+  const key = c.ownerHandle.toLowerCase();
+  const existing = bridgeEvidence.get(key) ?? [];
+  const added: BridgeEvidenceEntry[] = [];
+  for (const e of entries) {
+    if (existing.some((x) => x.url === e.url && x.target === e.target && x.kind === e.kind && x.anchorTarget === e.anchorTarget)) continue;
+    existing.push(e);
+    added.push(e);
+  }
+  bridgeEvidence.set(key, existing);
+  const tokenSnippets = added.filter((e) => !e.kind).map((e) => e.snippet);
+  if (tokenSnippets.length > 0) {
+    c.usernameMentions = [...(c.usernameMentions ?? []), ...tokenSnippets].slice(0, 4);
+  }
+  return added;
 }
 
 /** Link aggregators: pages built purely to enumerate someone's identities.
@@ -320,50 +413,41 @@ export function scoreBridgeEntry(
   return Math.round(score * 100) / 100;
 }
 
-/**
- * Reciprocity: which bridge edges have a matching reverse edge. An edge
- * owner→target is reciprocal when some entry (from ANY owner) asserts a
- * mention between the same two handles in the opposite direction — for
- * anchor-rename entries the pair is (target ↔ anchorTarget), and the rename
- * direction itself counts as the reverse assertion (the label literally
- * points back at the new profile). Returns keys `${ownerLc}->${targetLc}`
- * (owner lowercased as keyed in the map, target lowercased). Pure; drift/
- * separator-tolerant via normalizeHandleKey.
- */
+/** A reverse mention must come from a second page; an anchor is not reciprocal by itself. */
 export function computeReciprocal(
   bridgeEvidence: Record<string, BridgeEvidenceEntry[]>,
 ): Set<string> {
-  // Directed normalized edge set: every entry contributes owner→target, and
-  // anchor-rename entries additionally contribute target→anchorTarget (the
-  // rename direction: the OLD label points AT the NEW profile).
-  const edges = new Set<string>();
-  for (const [owner, entries = []] of Object.entries(bridgeEvidence)) {
-    const o = normalizeHandleKey(owner);
+  const pairs = new Map<string, Set<string>>();
+  const observations: Array<{ key: string; reverse: string; url: string }> = [];
+  for (const [owner, entries] of Object.entries(bridgeEvidence)) {
     for (const e of entries) {
-      const t = normalizeHandleKey(e.target ?? "");
-      if (o && t && o !== t) edges.add(`${o}->${t}`);
-      if (e.kind === "anchor-rename" && e.anchorTarget) {
-        const a = normalizeHandleKey(e.anchorTarget);
-        if (t && a && t !== a) edges.add(`${t}->${a}`);
-      }
+      if (e.kind === "anchor-rename" || !e.target) continue;
+      const from = owner.toLowerCase();
+      const to = e.target.toLowerCase();
+      if (from === to) continue;
+      const key = `${from}->${to}`;
+      const urls = pairs.get(key) ?? new Set();
+      urls.add(e.url);
+      pairs.set(key, urls);
+      observations.push({ key, reverse: `${to}->${from}`, url: e.url });
     }
   }
-  const out = new Set<string>();
-  for (const [owner, entries = []] of Object.entries(bridgeEvidence)) {
-    const o = normalizeHandleKey(owner);
-    for (const e of entries) {
-      const t = normalizeHandleKey(e.target ?? "");
-      if (!o || !t || o === t) continue;
-      // Anchor-rename: the pair is (target ↔ anchorTarget) — and the rename
-      // direction itself asserts the reverse (the old label points AT the new
-      // profile), so these are reciprocal whenever t→anchorTarget exists.
-      const a = e.kind === "anchor-rename" && e.anchorTarget ? normalizeHandleKey(e.anchorTarget) : "";
-      if ((a && edges.has(`${t}->${a}`)) || edges.has(`${t}->${o}`)) {
-        out.add(`${owner}->${(e.target ?? "").toLowerCase()}`);
-      }
+  return new Set(observations.filter((o) => [...(pairs.get(o.reverse) ?? [])].some((url) => url !== o.url)).map((o) => o.key));
+}
+
+/** Index evidence by the account it points to, not by the page hosting it. */
+function bridgeLeads(entries: Iterable<[string, BridgeEvidenceEntry[]]>): Map<string, BridgeEvidenceEntry[]> {
+  const leads = new Map<string, BridgeEvidenceEntry[]>();
+  for (const [owner, evidence] of entries) {
+    for (const e of evidence) {
+      const handle = (e.kind === "anchor-rename" ? e.anchorTarget : owner)?.toLowerCase();
+      if (!handle || isSeededHandleWord(handle)) continue;
+      const list = leads.get(handle) ?? [];
+      list.push(e);
+      leads.set(handle, list);
     }
   }
-  return out;
+  return leads;
 }
 
 /** Free-mail providers — a gmail.com domain tells us nothing to follow, but a
@@ -709,33 +793,14 @@ export async function runDeterministicWebSweep(
       scrapedPages.push({ source: c.url, text: page.text });
       c.ownerHandle = profileRootHandle(c.url) ?? undefined;
 
-      // Bridge edges against ALL known handles (not just the audited one).
-      const ownerLc = c.ownerHandle?.toLowerCase();
-      for (const h of knownHandles) {
-        if (ownerLc && normalizeHandleKey(c.ownerHandle!) === normalizeHandleKey(h)) continue;
-        const mentions = extractMentions(page.text, h);
-        if (mentions.length > 0 && c.ownerHandle) {
-          c.usernameMentions = [...(c.usernameMentions ?? []), ...mentions].slice(0, 4);
-          const key = c.ownerHandle.toLowerCase();
-          const entry = bridgeEvidence.get(key) ?? [];
-          if (!entry.some((e) => e.url === c.url && e.target === h)) {
-            entry.push({ url: c.url, snippet: mentions[0], target: h });
-          }
-          bridgeEvidence.set(key, entry);
-        }
-      }
-
-      // Anchor-rename bridges: [old](new) links. Direction is unambiguous —
-      // the labeled handle is the stale one, the target is the current one.
+      // Bridge edges against ALL known handles (not just the audited one):
+      // token mentions, anchor-rename links and profile links.
       if (c.ownerHandle) {
-        for (const ab of extractAnchorBridges(page.text, knownHandles)) {
-          const key = c.ownerHandle.toLowerCase();
-          const entry = bridgeEvidence.get(key) ?? [];
-          if (!entry.some((e) => e.url === c.url && e.target === ab.target && e.kind === "anchor-rename")) {
-            entry.push({ url: c.url, snippet: ab.snippet, target: ab.target, kind: "anchor-rename", anchorTarget: ab.anchorTarget });
-          }
-          bridgeEvidence.set(key, entry);
-        }
+        mergeBridgeEvidence(
+          bridgeEvidence,
+          c,
+          detectBridgesOnPage(c.url, page.text, c.ownerHandle, knownHandles),
+        );
       }
 
       // Link chase (primaries only — no recursive crawling). Aggregator pages
@@ -782,8 +847,8 @@ export async function runDeterministicWebSweep(
   onProgress?.(`[web-sweep] Round 1: ${round1.length} platform-targeted searches for "${username}"...`);
   await runSearchRound(username, round1);
   onProgress?.(`[web-sweep] Scraping candidates (budget ${maxScrapes}, ${[...candidateMap.values()].length} found so far)...`);
-  let seededHandles = new Set([normalizeHandleKey(username)]);
-  await scrapeWithBudget([...seededHandles]);
+  const seededHandles = new Set([normalizeHandleKey(username)]);
+  await scrapeWithBudget([]);
 
   // ── Round 2: snowball expansion from round-1 discoveries ──
   if (maxRounds > 1) {
@@ -803,54 +868,12 @@ export async function runDeterministicWebSweep(
     // wastes queries.
     const emailSeeds = mid.emails.filter((e) => !isVendorEmail(e)).slice(0, 3);
 
-    // ── BRIDGE OWNER HANDLES: the highest-value seeds ──
-    // When github.com/fixturenew mentions "fixtureveil" (the audited username), the
-    // page owner fixturenew is the CURRENT identity — the renamed handle the
-    // person actively uses. Search it aggressively across ALL platforms
-    // (Instagram, YouTube, X, LinkedIn, …). These are far more valuable than
-    // re-searching the stale audited handle.
-    const bridgeOwnerSeeds: string[] = [];
-    for (const c of candidateMap.values()) {
-      if (!c.ownerHandle || !c.usernameMentions || c.usernameMentions.length === 0) continue;
-      const ownerNorm = normalizeHandleKey(c.ownerHandle);
-      if (
-        ownerNorm === normalizeHandleKey(username) ||
-        isSeededHandleWord(c.ownerHandle) ||
-        seededHandles.has(ownerNorm)
-      ) continue;
-      bridgeOwnerSeeds.push(c.ownerHandle);
-      seededHandles.add(ownerNorm);
-    }
-    // Also collect bridge owners from the bridgeEvidence map (pages whose
-    // owner mentioned a known handle but might not have usernameMentions set).
-    for (const [owner] of bridgeEvidence) {
-      if (
-        owner === normalizeHandleKey(username) ||
-        isSeededHandleWord(owner) ||
-        seededHandles.has(owner)
-      ) continue;
-      // Find the original-cased handle from the candidates.
-      const matchC = [...candidateMap.values()].find(
-        (c) => c.ownerHandle && normalizeHandleKey(c.ownerHandle) === owner,
-      );
-      const displayHandle = matchC?.ownerHandle ?? owner;
-      bridgeOwnerSeeds.push(displayHandle);
-      seededHandles.add(owner);
-    }
-    // Anchor-rename TARGETS are the current identity even when the page is a
-    // third party's: [fixtureveil](https://x.com/fixturenew) means fixturenew is the
-    // renamed handle regardless of who owns the page containing the link.
-    for (const entries of bridgeEvidence.values()) {
-      for (const e of entries) {
-        const t = e.anchorTarget;
-        if (!t || isSeededHandleWord(t)) continue;
-        const tNorm = normalizeHandleKey(t);
-        if (tNorm === normalizeHandleKey(username) || seededHandles.has(tNorm)) continue;
-        if (bridgeOwnerSeeds.some((s) => normalizeHandleKey(s) === tNorm)) continue;
-        bridgeOwnerSeeds.push(t);
-        seededHandles.add(tNorm);
-      }
-    }
+    const bridgeOwnerSeeds = [...bridgeLeads(bridgeEvidence).keys()].filter((handle) => {
+      const key = normalizeHandleKey(handle);
+      if (seededHandles.has(key)) return false;
+      seededHandles.add(key);
+      return true;
+    });
 
     // ── DRIFT-VARIANT SEARCH SEEDS: people re-spell their own handle with
     // confusable digits where the letter form was taken (fixtureveil →
@@ -884,7 +907,7 @@ export async function runDeterministicWebSweep(
     // Fire bridge-owner searches FIRST (highest priority — current identity).
     if (bridgeOwnerSeeds.length > 0) {
       onProgress?.(
-        `[web-sweep] 🔑 Bridge owner handles discovered (CURRENT identity — highest priority): [${bridgeOwnerSeeds.join(", ")}]`,
+        `[web-sweep] 🔑 Bridge owner handles discovered (candidate links; verify ownership): [${bridgeOwnerSeeds.join(", ")}]`,
       );
       const before = new Set(candidateMap.keys());
       for (const seed of bridgeOwnerSeeds) {
@@ -948,33 +971,20 @@ export async function runDeterministicWebSweep(
   // set. Detection at scrape time only knows the seeds discovered so far, so a
   // page scraped in round 1 that links to a handle surfaced in round 2 would
   // be missed. One extra regex sweep is trivial and closes the gap.
-  const finalKnown = [username, ...snowballSeeds.filter((s) => !s.includes("@"))].filter((s) => !isSeededHandleWord(s));
+  const finalKnown = [...new Set([username, ...snowballSeeds.filter((s) => !s.includes("@") && !isSeededHandleWord(s))])];
   const textByUrl = new Map<string, string>();
   for (const p of scrapedPages) textByUrl.set(p.source.replace(/\/$/, ""), p.text);
   for (const c of [...candidateMap.values(), ...chaseQueue]) {
     if (!c.scraped || !c.ownerHandle) continue;
     const text = textByUrl.get(c.url.replace(/\/$/, ""));
     if (!text) continue;
-    for (const h of finalKnown) {
-      if (normalizeHandleKey(c.ownerHandle) === normalizeHandleKey(h)) continue;
-      const mentions = extractMentions(text, h);
-      if (mentions.length === 0) continue;
-      c.usernameMentions = [...(c.usernameMentions ?? []), ...mentions].slice(0, 4);
-      const key = c.ownerHandle.toLowerCase();
-      const entry = bridgeEvidence.get(key) ?? [];
-      if (!entry.some((e) => e.url === c.url && e.target === h)) {
-        entry.push({ url: c.url, snippet: mentions[0], target: h });
-      }
-      bridgeEvidence.set(key, entry);
-    }
-    for (const ab of extractAnchorBridges(text, finalKnown)) {
-      const key = c.ownerHandle.toLowerCase();
-      const entry = bridgeEvidence.get(key) ?? [];
-      if (!entry.some((e) => e.url === c.url && e.target === ab.target && e.kind === "anchor-rename")) {
-        entry.push({ url: c.url, snippet: ab.snippet, target: ab.target, kind: "anchor-rename", anchorTarget: ab.anchorTarget });
-      }
-      bridgeEvidence.set(key, entry);
-    }
+    // Same detector as scrape time — only the known-handle set has grown
+    // since the page was read.
+    mergeBridgeEvidence(
+      bridgeEvidence,
+      c,
+      detectBridgesOnPage(c.url, text, c.ownerHandle, finalKnown),
+    );
   }
 
   // ── Bridge enrichment: confidence + reciprocity over the FINAL map ──
@@ -985,7 +995,7 @@ export async function runDeterministicWebSweep(
   const reciprocalKeys = computeReciprocal(Object.fromEntries(bridgeEvidence));
   for (const [owner, entries] of bridgeEvidence) {
     for (const e of entries) {
-      const rec = !!e.target && reciprocalKeys.has(`${owner}->${e.target.toLowerCase()}`);
+      const rec = e.kind !== "anchor-rename" && !!e.target && reciprocalKeys.has(`${owner}->${e.target.toLowerCase()}`);
       e.reciprocal = rec;
       e.confidence = scoreBridgeEntry(e, e.url, rec);
     }
@@ -998,19 +1008,8 @@ export async function runDeterministicWebSweep(
   const candidates = [...candidateMap.values(), ...chaseQueue];
   const scraped = candidates.filter((c) => c.scraped).length;
 
-  // Collect bridge owner handles: pages whose owner is different from the
-  // audited username and whose page mentions a known handle (bridge evidence).
-  // These are the CURRENT identity handles — the highest-value leads.
-  const bridgeOwnerHandles = [...new Set(
-    [...bridgeEvidence.keys()]
-      .filter((k) => k !== normalizeHandleKey(username) && !isSeededHandleWord(k))
-      .map((k) => {
-        const matchC = candidates.find(
-          (c) => c.ownerHandle && normalizeHandleKey(c.ownerHandle) === k,
-        );
-        return matchC?.ownerHandle ?? k;
-      }),
-  )];
+  const bridgeOwnerHandles = [...bridgeLeads(bridgeEvidence).keys()]
+    .filter((handle) => normalizeHandleKey(handle) !== normalizeHandleKey(username));
 
   onProgress?.(
     `[web-sweep] ${candidates.length} candidate(s), ${scraped} scraped, ${snowballSeeds.length} snowball seed(s) → ${identifiers.emails.length} email(s), ${identifiers.socialHandles.length} handle(s), ${bridgeEvidence.size} bridge lead(s), ${bridgeOwnerHandles.length} bridge owner(s) [${bridgeOwnerHandles.join(", ") || "none"}].`,
@@ -1194,6 +1193,7 @@ export function rankHandles(
   }
 
   const auditedNorm = normalizeHandleKey(username);
+  const leads = bridgeLeads(Object.entries(bridgeEvidence ?? {}));
   const ranked = [...byKey.values()].map((entry): RankedHandle => {
     const r = entry.ranked;
     // Display handle = the most frequently seen variant.
@@ -1208,7 +1208,7 @@ export function rankHandles(
     r.usernameMatch =
       r.rawKeys.includes(username.toLowerCase()) || normalizeHandleKey(best) === auditedNorm;
 
-    const ev = r.rawKeys.flatMap((k) => bridgeEvidence?.[k] ?? []);
+    const ev = r.rawKeys.flatMap((k) => leads.get(k) ?? []);
     if (ev.length > 0) {
       r.bridge = true;
       r.bridgeEvidence = ev;
@@ -1297,18 +1297,20 @@ export function renderWebSweepBlock(result: WebSweepResult): string {
       // Cite bridge evidence verbatim — the stale-badge signature.
       const bridges = ranked.filter((r) => r.bridge && r.bridgeEvidence);
       if (bridges.length > 0) {
-        lines.push(`**🌉 Bridge leads** — a page owned by this handle mentions the audited username \`${result.username}\` (or another discovered handle). This is the signature of a stale cross-reference (renamed handle, old badge, forgotten link) and the strongest attribution lead. The page owner is the subject's **current/active identity** — search this handle on other platforms.`);
+        lines.push(`**🌉 Bridge leads** — a page owned by this handle mentions the audited username \`${result.username}\` (or another discovered handle). This is the signature of a stale cross-reference (renamed handle, old badge, forgotten link) and the strongest attribution lead. The page or linked profile is a candidate; the relationship and ownership still need independent evidence.`);
         lines.push("");
         lines.push(`*Confidence scale: anchor-rename 1.0 > own link-aggregator page 0.9 > own platform profile 0.8 > third-party page 0.5; a reciprocal (↔ two-way) mention adds +0.2 (capped at 1.0). Labels: HIGH ≥ 0.9, MEDIUM ≥ 0.6, LOW < 0.6.*`);
         lines.push("");
         for (const r of bridges) {
           const confLabel = r.bridgeConfidence !== undefined ? ` [${confidenceLabel(r.bridgeConfidence)} ${r.bridgeConfidence.toFixed(2)}]` : "";
-          lines.push(`- **\`${r.handle}\`** (${r.platforms.join(", ")})${confLabel} — **THIS IS THE CURRENT IDENTITY**. Owner page links back to old handle:`);
+          lines.push(`- **\`${r.handle}\`** (${r.platforms.join(", ")})${confLabel} — **Candidate link** — evidence:`);
           for (const ev of r.bridgeEvidence!.slice(0, 2)) {
             const evConf = ev.confidence !== undefined ? ` [${confidenceLabel(ev.confidence)} ${ev.confidence.toFixed(2)}]` : "";
             const rec = ev.reciprocal ? " ↔ reciprocal" : "";
             if (ev.kind === "anchor-rename") {
-              lines.push(`  - [${ev.url}](${ev.url}) — **anchor-rename**${evConf}${rec}: visible link text is \`${ev.target ?? result.username}\` but the link target is \`${ev.anchorTarget}\` — the handle was renamed — _"${ev.snippet}"_`);
+              lines.push(`  - [${ev.url}](${ev.url}) — **anchor-rename**${evConf}${rec}: visible link text is \`${ev.target ?? result.username}\` but the link target is \`${ev.anchorTarget}\` — possible rename — _"${ev.snippet}"_`);
+            } else if (ev.kind === "profile-link") {
+              lines.push(`  - [${ev.url}](${ev.url}) links to the old profile \`${ev.snippet}\`${evConf}${rec} — handle \`${ev.target ?? result.username}\``);
             } else {
               lines.push(`  - [${ev.url}](${ev.url}) mentions old handle \`${ev.target ?? result.username}\`${evConf}${rec} — _"${ev.snippet}"_`);
             }
@@ -1374,7 +1376,7 @@ export function renderWebContextForPrompt(result: WebSweepResult): string {
 
   const lines: string[] = [];
   lines.push("=== DETERMINISTIC WEB LEADS (GROUND TRUTH — already extracted, do NOT re-discover) ===");
-  lines.push("These were found by a deterministic search+scrape+regex pass (no LLM), including a snowball expansion round re-seeded with round-1 discoveries. Treat them as verified facts. REASON about them: corroborate by scraping the URLs, attribute in Identity Resolution, and explain the connections. Do not ignore or contradict them without evidence.");
+  lines.push("These were found by a deterministic search+scrape+regex pass (no LLM), including a snowball expansion round re-seeded with round-1 discoveries. The extracted strings and cited URLs are observations, not verified identity links. Separate candidates from supported attributions in Identity Resolution.");
   lines.push("");
 
   if (result.redditProfile?.createdUtc) {
@@ -1393,20 +1395,21 @@ export function renderWebContextForPrompt(result: WebSweepResult): string {
   }
 
   if (bridges.length > 0) {
-    lines.push("BRIDGE LEADS (HIGHEST PRIORITY) — a page owned by this handle mentions the audited username or another discovered handle. This is the signature of a stale cross-reference (renamed handle, old badge, forgotten link). The PAGE OWNER is likely the subject’s CURRENT/NEW identity — the handle they switched to after renaming. The handle mentioned (the audited username) is the OLD/STALE one. An ANCHOR-RENAME bridge (a link whose visible text is the old handle but whose target is a different profile) is the strongest form — its direction is unambiguous.");
+    lines.push("BRIDGE LEADS (HIGHEST PRIORITY) — a page owned by this handle mentions the audited username or another discovered handle. This is the signature of a stale cross-reference (renamed handle, old badge, forgotten link). A mention can describe another person. An ANCHOR-RENAME bridge records a specific label-to-profile link; the target is the candidate, not the publisher. Neither proves a rename or common ownership by itself.");
     lines.push("");
-    lines.push("KEY INFERENCE: When you see github.com/fixturenew mentioning fixtureveil, it means fixtureveil RENAMED to fixturenew. Search for the NEW handle (fixturenew) on Instagram, YouTube, Twitter, LinkedIn, etc. — that is where their active profiles will be.");
     lines.push("CONFIDENCE: each bridge carries a deterministic score — anchor-rename 1.0 > own link-aggregator page 0.9 > own platform profile 0.8 > third-party page 0.5, +0.2 for a reciprocal (↔) two-way mention, capped at 1.0. RECIPROCAL and ANCHOR-RENAME bridges are the strongest attribution signals; LOW-confidence one-way third-party mentions may be ambient (a namesake mention) — verify before treating them as rename evidence.");
     lines.push("");
     for (const r of bridges) {
       const confLabel = r.bridgeConfidence !== undefined ? ` [${confidenceLabel(r.bridgeConfidence)} ${r.bridgeConfidence.toFixed(2)}]` : "";
-      lines.push(`- **${r.handle}** (${r.platforms.join(", ")})${confLabel} — THIS IS THE CURRENT IDENTITY. Search for \`${r.handle}\` on other platforms.`);
+      lines.push(`- **${r.handle}** (${r.platforms.join(", ")})${confLabel} — candidate link; ownership unverified.`);
       for (const ev of r.bridgeEvidence!.slice(0, 2)) {
         const evConf = ev.confidence !== undefined ? ` [${confidenceLabel(ev.confidence)} ${ev.confidence.toFixed(2)}]` : "";
         const rec = ev.reciprocal ? " [↔ RECIPROCAL]" : "";
         lines.push(`    URL: ${ev.url}${evConf}${rec}`);
         if (ev.kind === "anchor-rename") {
-          lines.push(`    ANCHOR-RENAME (strongest signal, unambiguous direction): the visible link text is "${ev.target ?? result.username}" but the link points to @${ev.anchorTarget} — the handle was renamed FROM ${ev.target ?? result.username} TO ${ev.anchorTarget}. Search ${ev.anchorTarget} everywhere.`);
+          lines.push(`    ANCHOR-RENAME (strongest signal, unambiguous direction): the visible link text is "${ev.target ?? result.username}" but the link points to @${ev.anchorTarget} — possible rename; verify ownership independently.`);
+        } else if (ev.kind === "profile-link") {
+          lines.push(`    PROFILE LINK: the page links to the old handle's own profile ${ev.snippet} — a stale cross-reference.`);
         } else {
           lines.push(`    mentions OLD handle "${ev.target ?? result.username}" — evidence: "${ev.snippet}"`);
         }
@@ -1416,7 +1419,7 @@ export function renderWebContextForPrompt(result: WebSweepResult): string {
   }
 
   if (clusters.length > 0) {
-    lines.push("CROSS-PLATFORM CLUSTERS — the same handle (separator-drift tolerant) reused on 2+ platforms (strong same-person signal):");
+    lines.push("CROSS-PLATFORM CLUSTERS — the same handle (separator-drift tolerant) observed on 2+ platforms (not an ownership claim):");
     for (const r of clusters.slice(0, 8)) {
       const variants = r.variants.length > 1 ? ` (variants: ${r.variants.join(", ")})` : "";
       lines.push(`- ${r.handle}${variants}: ${r.platforms.join(", ")} — ${r.urls.join(" ")}`);

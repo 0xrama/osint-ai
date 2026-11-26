@@ -13,11 +13,8 @@ describe("eval suite: per-category acceptance gates", () => {
   test("bridge detection — at least one bridge-owner handle found", async () => {
     const ag = await runEvalSuite(pick(["bridge"]));
     expect(ag.failures).toEqual([]);
-    // Bridge-1 has a clear stale-reference edge. Bridge recall may be low
-    // because the eval injects scrapedPage data directly without an actual
-    // page scrape — the bridge-detection regex needs the real markdown
-    // formatting to trigger. But precision should be clean (no false bridge).
-    expect(ag.meanBridgeF1).toBeGreaterThanOrEqual(0.0); // relaxed: DI scrape path differs from real Firecrawl
+    expect(ag.perFixture.find((m) => m.fixtureId === "bridge-1")?.bridgeRecall).toBe(1);
+    expect(ag.meanBridgeF1).toBe(1);
     expect(ag.meanIdentifierF1).toBeGreaterThanOrEqual(0.2);
   });
 
@@ -33,19 +30,17 @@ describe("eval suite: per-category acceptance gates", () => {
     const ag = await runEvalSuite(pick(["unrelated-handle"]));
     expect(ag.failures).toEqual([]);
     const m = ag.perFixture.find((x) => x.fixtureId === "unrelated-1")!;
-    // The scraped page IS extracted (it carries real identity data).
-    // Attribution top-1 may fire because the GitHub profile has name/email.
-    // The key test: bridge edges are NOT claimed for unrelated lookalikes.
-    expect(m.bridgeFalsePositiveRate).toBeGreaterThanOrEqual(0);
+    // The page can be discovered without being a bridge or an attribution.
+    expect(m.bridgeFalsePositiveRate).toBe(0);
+    expect(m.attributionTop1Correct).toBe(true);
   });
 
-  test("common username — sweep runs without errors", async () => {
+  test("common username — neighboring names don't create bridges", async () => {
     const ag = await runEvalSuite(pick(["common-username"]));
     expect(ag.failures).toEqual([]);
-    // Three profiles scraped for "john" — may produce handles as identifiers
-    // (they were genuinely scraped). Attribution top-1 depends on
-    // corroboration; we only assert the sweep completed without failure.
-    expect(ag.perFixture.length).toBeGreaterThanOrEqual(1);
+    const m = ag.perFixture.find((x) => x.fixtureId === "common-username-1")!;
+    expect(m.bridgeFalsePositiveRate).toBe(0);
+    expect(m.attributionTop1Correct).toBe(true);
   });
 
   test("collaborator commits — collaborator emails excluded from identifiers", async () => {
@@ -54,11 +49,9 @@ describe("eval suite: per-category acceptance gates", () => {
     const m = ag.perFixture.find((x) => x.fixtureId === "collaborator-commit-1")!;
     // Key invariant: collaborator emails (bob@, carol@) must NEVER appear.
     expect(m.falsePositives.filter((fp) => fp.includes("bob") || fp.includes("carol")).length).toBe(0);
-    // Owner emails should be found (at least one).
-    const foundOwner = m.truePositives.filter((tp) =>
-      tp.includes("alice@personal.dev") || tp.includes("alice@company.com"),
-    );
-    expect(foundOwner.length).toBeGreaterThanOrEqual(1);
+    // One is visible in the profile; the other is only in an owner commit.
+    expect(m.truePositives).toContain("email:alice@personal.dev");
+    expect(m.truePositives).toContain("email:alice@company.com");
   });
 
   test("vendor emails — personal-site fixture runs without network access", async () => {

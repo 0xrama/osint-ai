@@ -353,13 +353,11 @@ describe("web-sweep reciprocity detection (computeReciprocal)", () => {
 		expect(rec.has("handleb->handlea")).toBe(true);
 	});
 
-	test("anchor-rename form: the rename pair (target ↔ anchorTarget) counts as the reverse edge", () => {
-		// Owner's page carries [old](new) — the label literally points back at
-		// the new profile, so the pair is reciprocal by construction.
+	test("an anchor-rename is not independent evidence of its own reverse", () => {
 		const rec = computeReciprocal({
 			fixturenew: [{ url: "https://github.com/fixturenew", snippet: "…", target: "fixtureveil", kind: "anchor-rename", anchorTarget: "fixturenew" }],
 		});
-		expect(rec.has("fixturenew->fixtureveil")).toBe(true);
+		expect(rec.size).toBe(0);
 	});
 
 	test("a one-way edge is NOT reciprocal", () => {
@@ -462,5 +460,101 @@ describe("web-sweep enrichment: every exported bridge entry carries confidence/r
 				expect(typeof e.reciprocal).toBe("boolean");
 			}
 		}
+	});
+});
+
+/**
+ * Regression: what counts as a bridge mention.
+ *
+ * The sweep's private mention test disagreed with its own docstring and with
+ * the copies in identity-graph.ts / corroboration.ts: it MISSED `@handle`
+ * (the canonical mention form) while accepting URL fragments
+ * (`/handle/i/…`, `id=handle`) and neighbouring handles (`old-handle`,
+ * `handle-01` merely naming themselves on their own pages) — each a false
+ * 0.8-confidence bridge whose owner was then reported as the subject's
+ * CURRENT identity. The rule now lives in extract.ts (`handleTokenSource`);
+ * a link to a profile is a separate, URL-shaped signal (`profile-link`).
+ */
+describe("web-sweep bridge mention rule (precision + recall)", () => {
+	/** One page owned by `owner`, surfaced by search because its snippet names the audited handle. */
+	async function sweepPage(owner: string, markdown: string) {
+		const pageUrl = `https://github.com/${owner}`;
+		const result = await runDeterministicWebSweep("fixtureveil", () => {}, {
+			maxScrapes: 4,
+			maxRounds: 1,
+			deps: {
+				search: async (query) =>
+					query.includes("fixtureveil")
+						? [{ query, url: pageUrl, title: owner, description: `${owner} — fixtureveil`, markdown: "" }]
+						: [],
+				scrape: async (url) => ({ url, title: owner, description: "", markdown, links: [] }),
+				redditAbout: async () => null,
+			},
+		});
+		return Object.values(result.bridgeEvidence ?? {}).flat().filter((e) => e.target === "fixtureveil");
+	}
+
+	test("a page whose ONLY occurrences are URL fragments is not a bridge", async () => {
+		const ev = await sweepPage(
+			"fixturefan",
+			"imgur.com/fixtureveil/i/abc · reddit.com/r/fixtureveil/ · tracking?id=fixtureveil&x=1",
+		);
+		expect(ev).toHaveLength(0);
+	});
+
+	test("a neighbouring handle naming only ITSELF is not a bridge (no fake rename edge)", async () => {
+		// `fixtureveil-01`, `old-fixtureveil`, `fixtureveil.dev` are DIFFERENT
+		// handles; a page stating its own name must never read as a mention of
+		// the audited one.
+		for (const owner of ["fixtureveil-01", "old-fixtureveil", "fixtureveil.dev"]) {
+			expect(await sweepPage(owner, `## ${owner}\nJust my page.`)).toHaveLength(0);
+		}
+	});
+
+	test("token forms that ARE mentions: plain, @-mention, bracket, u/ prefix", async () => {
+		expect((await sweepPage("fixturenew", "Previously known as fixtureveil.")).length).toBeGreaterThan(0);
+		expect((await sweepPage("fixturenew", "My old account is @fixtureveil, go follow it.")).length).toBeGreaterThan(0);
+		expect((await sweepPage("fixturenew", "Previously [fixtureveil] on reddit.")).length).toBeGreaterThan(0);
+		expect((await sweepPage("fixturenew", "I also post as u/fixtureveil on reddit.")).length).toBeGreaterThan(0);
+	});
+
+	test("a link to the old handle's own profile is a `profile-link` bridge (by URL shape, not substring)", async () => {
+		const full = await sweepPage("fixturenew", "Old account: https://x.com/fixtureveil");
+		expect(full).toHaveLength(1);
+		expect(full[0].kind).toBe("profile-link");
+		expect(full[0].snippet).toBe("https://x.com/fixtureveil");
+		expect(full[0].confidence).toBe(0.8);
+
+		// Scheme-less form: detected the same way, canonicalized.
+		const bare = await sweepPage("fixturenew", "Old account: x.com/fixtureveil");
+		expect(bare).toHaveLength(1);
+		expect(bare[0].kind).toBe("profile-link");
+		expect(bare[0].snippet).toBe("https://x.com/fixtureveil");
+	});
+
+	test("subreddit, content, and nested URL paths are not profile links", async () => {
+		expect(await sweepPage("fixturenew", "I moderate reddit.com/r/fixtureveil/")).toHaveLength(0);
+		expect(await sweepPage("fixturenew", "See https://x.com/fixtureveil/status/42 and https://github.com/fixtureveil/project")).toHaveLength(0);
+	});
+
+	test("an anchor label does not also create a mention bridge for its publisher", async () => {
+		const ev = await sweepPage("fixturefan", "[@fixtureveil](https://x.com/fixturenew)");
+		expect(ev.map((e) => e.kind)).toEqual(["anchor-rename"]);
+		const [ranked] = rankHandles([{ platform: "x", handle: "fixturenew", url: "https://x.com/fixturenew" }], "fixtureveil", { fixturefan: ev });
+		expect(ranked.bridge).toBe(true);
+	});
+
+	test("token mention + profile link on one page → ONE evidence entry (no duplicate)", async () => {
+		const ev = await sweepPage("fixturenew", "Old account: https://x.com/fixtureveil — formerly fixtureveil");
+		expect(ev).toHaveLength(1);
+		expect(ev[0].kind).toBeUndefined();
+	});
+
+	test("anchor-rename whose visible label is an @-mention is detected at 1.0", async () => {
+		const ev = await sweepPage("fixturenew", "[@fixtureveil](https://x.com/fixturenew)");
+		const anchor = ev.find((e) => e.kind === "anchor-rename");
+		expect(anchor).toBeDefined();
+		expect(anchor!.anchorTarget).toBe("fixturenew");
+		expect(anchor!.confidence).toBe(1);
 	});
 });

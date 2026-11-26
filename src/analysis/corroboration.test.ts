@@ -313,7 +313,7 @@ describe("independence counting", () => {
     expect(name.sourceBreakdown.reddit_evidence).toBe(1);
   });
 
-  test("web platforms AND page URLs both count (capped at 3)", () => {
+  test("each web page counts once; a platform label is not another source", () => {
     const res = run({
       webSweep: mkWebSweep({
         identifiers: { emails: [], socialHandles: [mkHandle("x", "janedoe", "https://x.com/janedoe")] },
@@ -326,8 +326,8 @@ describe("independence counting", () => {
       directIdentifiers: { emails: [], socialHandles: [] },
     });
     const h = res.clusters.find((c) => c.signalType === "handle")!;
-    // platform:x + url:page1 + url:page2 = 3 (cap)
-    expect(h.sourceBreakdown.web).toBe(3);
+    expect(h.sourceBreakdown.web).toBe(2);
+    expect(h.evidence).toEqual(["https://page1.com", "https://page2.com"]);
   });
 
   test("cross-domain sum matches the plan example", () => {
@@ -602,7 +602,7 @@ describe("no double counting across domains", () => {
       directIdentifiers: { emails: [], socialHandles: [] },
     });
     const h = res.clusters.find((c) => c.signalType === "handle")!;
-    expect(h.sourceBreakdown.web).toBe(2); // platform:instagram + url:page.com
+    expect(h.sourceBreakdown.web).toBe(1);
     expect(h.sourceBreakdown.direct).toBe(0);
     expect(h.sourceBreakdown.github).toBe(0);
   });
@@ -847,6 +847,15 @@ describe("reddit-side handle disclosures", () => {
     expect(h.evidence).toContain("/r/disclosure/1");
   });
 
+  test("a corpus mention and a finding citing the same post count once", () => {
+    const res = run({
+      webSweep: mkSweep(),
+      corpusTexts: [{ text: "my discord is nightowl42", permalink: "/r/chat/abc/" }],
+      structured: mkStructured([mkFinding("cross_platform_handle", "discord is nightowl42", ["https://reddit.com/r/chat/abc"])]),
+    });
+    expect(res.clusters.find((c) => c.signalType === "handle")?.sourceBreakdown.reddit_evidence).toBe(1);
+  });
+
   test("audited username mentioned in the corpus never creates or feeds a cluster", () => {
     const res = run({
       webSweep: mkSweep(),
@@ -862,7 +871,7 @@ describe("reddit-side handle disclosures", () => {
 /* ── Platform vs domain de-conflation in the tier bonus ────────────────── */
 
 describe("platform de-conflation", () => {
-  test("one platform through two pipes (web github.com + GitHub API) → NO cluster tier, domainCount 2", () => {
+  test("one GitHub profile through two pipes counts once", () => {
     const res = run({
       webSweep: mkWebSweep({
         identifiers: { emails: [], socialHandles: [mkHandle("github", "janedoe", "https://github.com/janedoe")] },
@@ -876,9 +885,41 @@ describe("platform de-conflation", () => {
     });
     const h = res.clusters.find((c) => c.signalType === "handle")!;
     expect(h.tier).toBeUndefined(); // single platform → no tier, no +1 bonus
-    expect(h.domainCount).toBe(2); // but both pipes still show in the breakdown
-    expect(h.sourceBreakdown.web).toBe(2); // platform:github + url
-    expect(h.sourceBreakdown.github).toBe(1);
+    expect(h.domainCount).toBe(1);
+    expect(h.independentSources).toBe(1);
+    expect(h.sourceBreakdown.web).toBe(1);
+    expect(h.sourceBreakdown.github).toBe(0);
+    expect(h.confidence).toBe("low");
+  });
+
+  test("separator-bearing handles keep page provenance, and profile emails dedupe across pipes", () => {
+    const email = "jane@fixture.test";
+    const result = run({
+      webSweep: mkWebSweep({
+        identifiers: { emails: [email], socialHandles: [mkHandle("github", "jane-doe", "https://github.com/jane-doe")] },
+        identifierSources: {
+          handles: { "github:jane-doe": ["https://www.github.com/Jane-Doe/"] },
+          emails: { [email]: ["https://www.github.com/Jane-Doe/"] },
+          freemail: {},
+        },
+      }),
+      gitHub: mkGitHub([mkGitHubIdentity({ login: "jane-doe", email })]),
+    });
+    expect(result.clusters).toHaveLength(2);
+    for (const c of result.clusters) {
+      expect(c.independentSources).toBe(1);
+      expect(c.evidence).toContain("https://www.github.com/Jane-Doe/");
+    }
+  });
+
+  test("commit-only email keeps its repository evidence without masquerading as a profile field", () => {
+    const gitHub = mkGitHub([mkGitHubIdentity({
+      login: "jane-doe",
+      commitAuthors: [{ name: "Jane Doe", email: "jane@fixture.test", repo: "jane-doe/project", attributedLogin: "jane-doe" }],
+    })]);
+    const email = run({ gitHub }).clusters.find((c) => c.signalType === "email");
+    expect(email?.sourceBreakdown.github).toBe(1);
+    expect(email?.evidence).toEqual(["https://github.com/jane-doe/project"]);
   });
 
   test("genuinely different platforms (web x + GitHub login) still earn the cluster tier", () => {

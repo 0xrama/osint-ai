@@ -35,8 +35,9 @@
  * `emptyFindings()` in findings.ts.
  */
 
-import { normalizeHandleKey, type DirectIdentifiers } from "./extract.ts";
+import { findHandleToken, normalizeHandleKey, type DirectIdentifiers } from "./extract.ts";
 import { rankHandles, type WebSweepResult } from "./web-sweep.ts";
+import { buildIdentityGraph, hasUnlinkedUsernameMatch, type IdentityGraph } from "./identity-graph.ts";
 import type { GitHubPassResult, GitHubIdentity } from "./github-pass.ts";
 import { isReclaimedHandle, type TwitterPassResult } from "./twitter-pass.ts";
 import type { StructuredFindings, Finding, FindingCategory } from "./findings.ts";
@@ -61,8 +62,7 @@ export type Confidence = "low" | "medium" | "high";
 export interface SourceBreakdown {
   /** distinct Reddit permalinks across the finding evidence */
   reddit_evidence: number;
-  /** distinct web-sweep sources: distinct platforms/URLs for handles,
-   *  distinct pages for emails */
+  /** distinct web pages; handles without page provenance fall back to one observation per platform */
   web: number;
   /** distinct GitHub anchors: profile fields + distinct commit repos */
   github: number;
@@ -82,7 +82,7 @@ export interface CorroborationCluster {
   confidence: Confidence;
   /** total independent corroborating sources across ALL domains */
   independentSources: number;
-  /** how many distinct DOMAINS (of the 4) contributed ≥1 source */
+  /** how many observation domains contributed at least one source */
   domainCount: number;
   sourceBreakdown: SourceBreakdown;
   /** true when independentSources >= 2 (weak signals triangulated) */
@@ -126,6 +126,8 @@ export interface CorroborationInput {
   webSweep?: WebSweepResult;
   gitHub?: GitHubPassResult;
   twitter?: TwitterPassResult;
+  /** Reuse the report graph when available to exclude unlinked exact username matches. */
+  identityGraph?: IdentityGraph;
   /** Raw pre-filter Reddit item texts (+ their permalinks). The corpus
    *  URL-extractor only matches full profile URLs, so a VERBAL handle
    *  disclosure ("my discord is xyz42", no URL) never becomes an observation.
@@ -288,6 +290,27 @@ function strongIdentityType(t: SignalType): boolean {
   return t === "real_name" || t === "email" || t === "handle";
 }
 
+/**
+ * Corroboration bonus for a handle's sweep tier.
+ *
+ * A BRIDGE carries the sweep's own deterministic confidence (anchor-rename
+ * 1.0 > own link-aggregator 0.9 > own platform profile 0.8 > third-party
+ * 0.5, +0.2 reciprocal, capped at 1.0) — the project's single strongest
+ * attribution lead. Give it a small bonus only when it clears the sweep's
+ * low-confidence band. A tier bonus is a heuristic, not another observation;
+ * a single page should not turn into high-confidence attribution.
+ */
+function bridgeTierBonus(
+  tier: "bridge" | "cross-platform cluster",
+  bridgeConfidence?: number,
+): number {
+  if (tier === "cross-platform cluster") return 1;
+  // Unenriched evidence (no confidence attached) is graded as an own-profile
+  // mention — the typical shape.
+  const conf = bridgeConfidence ?? 0.8;
+  return conf >= 0.6 ? 1 : 0;
+}
+
 /* ────────────────────────────────────────────────────────────────────────
  * Contradiction detection + overallRisk ladder.
  * ──────────────────────────────────────────────────────────────────────── */
@@ -357,6 +380,8 @@ interface ClusterAccumulator {
   accountCreated?: string;
   /** handle tier from rankHandles (bridge / cross-platform cluster) */
   tier?: "bridge" | "cross-platform cluster";
+  /** the sweep's deterministic confidence for the bridge evidence (max entry) */
+  bridgeConfidence?: number;
 }
 
 function isEmptyBreakdown(b: SourceBreakdown): boolean {
@@ -377,26 +402,40 @@ function addSource(
  * Main computation.
  * ──────────────────────────────────────────────────────────────────────── */
 
+/** Canonicalize URL spelling for duplicate-read detection, without dropping identity query parameters. */
+function normUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    let host = url.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "twitter.com" || host === "mobile.twitter.com") host = "x.com";
+    let path = url.pathname.replace(/\/+$/, "");
+    if (host === "github.com" || host === "x.com") path = path.toLowerCase();
+    const query = host === "github.com" || host === "x.com" ? "" : url.search;
+    return `${host}${url.port ? `:${url.port}` : ""}${path}${query}`;
+  } catch {
+    return raw.trim();
+  }
+}
+
 function normPermalink(permalink: string): string {
   return permalink
     .trim()
     .replace(/\/+$/, "")
     .replace(/^https?:\/\/(www\.)?/i, "")
+    .replace(/^(?:old\.|new\.|np\.)?reddit\.com(?=\/)/i, "")
     .toLowerCase();
 }
 
 /**
- * Word-boundary mention test for a handle spelling in free text — mirrors
- * web-sweep.ts's extractMentions (not exported, so re-implemented locally).
- * The preceding-char class excludes URL separators (`/ = & ?`) on TOP of the
- * word-boundary rule, so a handle inside a path/query fragment
- * (`/xyz42/i/`, `?id=xyz42`) does NOT count, while `@xyz42`, `[xyz42]`,
- * `"xyz42"` and bare ` xyz42 ` do. The trailing lookahead rejects run-ons
- * (`?id=xyz42abc`).
+ * Word-boundary mention test for a handle spelling in free text — the
+ * canonical rule from extract.ts (`handleTokenSource`), shared with the
+ * sweep's bridges, the identity graph's disclosure edges and the Twitter
+ * triage. A handle inside a path/query fragment (`/xyz42/i/`, `?id=xyz42`)
+ * or a neighbouring handle (`xyz42-alt`) does NOT count, while `@xyz42`,
+ * `[xyz42]`, `"xyz42"` and bare ` xyz42 ` do.
  */
 function mentionsHandleToken(text: string, handle: string): boolean {
-  const escaped = handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(^|[^\\w/=&?])(${escaped})(?![\\w])`, "i").test(text);
+  return findHandleToken(text, handle) >= 0;
 }
 
 /** Short verbatim snippet around the first occurrence of `handle` — evidence
@@ -446,6 +485,22 @@ function computeInner(
   const di = input.directIdentifiers;
   const webSweep = input.webSweep;
   const gitHub = input.gitHub;
+  const auditedKey = normalizeHandleKey(username);
+  const sameUsername = (value: string): boolean => Boolean(auditedKey) && normalizeHandleKey(value) === auditedKey;
+  const foundUsernameMatch = (gitHub?.identities ?? []).some((id) => sameUsername(id.login)) ||
+    (input.twitter?.results ?? []).some((r) => r.profile && sameUsername(r.profile.screenName)) ||
+    (webSweep?.identifiers.socialHandles ?? []).some((h) => h.platform !== "reddit" && sameUsername(h.handle));
+  const unlinkedMatch = foundUsernameMatch && hasUnlinkedUsernameMatch(input.identityGraph ?? buildIdentityGraph({
+    username, webSweep, gitHub, twitter: input.twitter, corpusIdentifiers: di, corpusTexts: input.corpusTexts,
+  }), username);
+  // A web scrape and a repo commit can validate fields on a lookalike account,
+  // but do not tie that account to Reddit. Leave the observations in their
+  // respective pass reports; only exclude them from the audit score.
+  const isUnlinkedProfile = (url: string): boolean => {
+    if (!unlinkedMatch) return false;
+    const root = normUrl(url).match(/^(?:github\.com|x\.com)\/([\w.-]+)$/);
+    return !!root && sameUsername(root[1]);
+  };
 
   /* ── Collect candidate signals into per-type lists ── */
   type Candidate = {
@@ -530,23 +585,27 @@ function computeInner(
 
   // --- Web sweep (web domain: provenance URLs / platforms) ---
   const idSources = webSweep?.identifierSources;
+  // Provenance is keyed by the RAW lowercase handle (attributeSources), not by
+  // the separator-normalized key — looking it up by norm silently dropped the
+  // page URLs of every handle containing ".", "_" or "-".
+  const webUrlsForHandle = (platform: string, handle: string): string[] => {
+    const key = `${platform}:${handle.toLowerCase()}`;
+    return idSources?.handles?.[key] ?? [];
+  };
   for (const h of webSweep?.identifiers?.socialHandles ?? []) {
     const norm = normalizeHandleKey(String(h?.handle ?? ""));
     if (!norm) continue;
-    const key = `${h?.platform ?? "?"}:${norm}`;
-    const urls = idSources?.handles?.[key.toLowerCase()] ?? [];
-    // Distinct platforms AND distinct page URLs count as web sources (deduped).
-    const members = new Set<string>();
-    members.add(`platform:${h?.platform ?? "?"}`);
-    for (const u of urls.slice(0, 3)) members.add(`url:${u}`);
-    for (const m of members) {
+    const urls = webUrlsForHandle(String(h?.platform ?? "?"), String(h?.handle ?? ""));
+    // A platform labels an observation; it is not another observation.
+    for (const url of urls.length ? urls : [undefined]) {
+      if (isUnlinkedProfile(url ?? h.url)) continue;
       candidates.push({
         signalType: "handle",
         norm,
         display: String(h?.handle ?? norm),
         domain: "web",
-        sourceId: `web:${m}`,
-        evidence: urls[0] ?? "",
+        sourceId: url ? `web:url:${normUrl(url)}` : `web:platform:${h?.platform ?? "?"}`,
+        evidence: url ?? h.url,
         platform: String(h?.platform ?? "?"),
       });
     }
@@ -556,25 +615,40 @@ function computeInner(
     if (!em || isContentlessEmail(em)) continue;
     const urls = idSources?.emails?.[em] ?? [];
     for (const u of urls.slice(0, 3)) {
+      if (isUnlinkedProfile(u)) continue;
       candidates.push({
         signalType: "email",
         norm: em,
         display: em,
         domain: "web",
-        sourceId: `web:email:${u}`,
+        sourceId: `web:email:${normUrl(u)}`,
         evidence: u,
       });
     }
   }
 
   // --- GitHub pass (github domain: profile fields + commit repos) ---
-  const ghIdentities: GitHubIdentity[] = gitHub?.identities ?? [];
-  const ghAnchors = new Map<string, GitHubIdentity>(); // login -> identity
-  for (const id of ghIdentities) ghAnchors.set(String(id?.login ?? "").toLowerCase(), id);
+  const ghIdentities: GitHubIdentity[] = (gitHub?.identities ?? []).filter((id) => !(unlinkedMatch && sameUsername(id.login)));
+
+  /** ONE OBSERVATION COUNTS ONCE (gotcha #7), across pipes: when the web sweep
+   *  already READ an account's profile page, the API pass's read of the same
+   *  account (its existence, its public-email field) is the same observation
+   *  through a second pipe — not an independent source, and not a second
+   *  domain. Before this, a pure namesake (same username string, nothing else)
+   *  reached MEDIUM confidence purely because one GitHub profile was seen twice
+   *  (page scrape + REST API → "web + github" → +2 cross-domain bonus), and
+   *  since corroboration is the risk FLOOR that promoted the headline risk.
+   *  Fields the sweep cannot read (name/company/location, commit identities)
+   *  are never duplicates. */
+  const webReadProfile = (urls: string[], ...profileUrls: string[]): boolean => {
+    const seen = new Set(urls.map(normUrl));
+    return profileUrls.some((p) => seen.has(normUrl(p)));
+  };
 
   for (const id of ghIdentities) {
     const login = String(id?.login ?? "").toLowerCase();
     if (!login) continue;
+    const profileUrl = `https://github.com/${login}`;
     if (id?.location) {
       candidates.push({
         signalType: "location",
@@ -608,14 +682,18 @@ function computeInner(
       });
     }
     if (id?.email && !isContentlessEmail(id.email)) {
-      candidates.push({
-        signalType: "email",
-        norm: id.email.toLowerCase().trim(),
-        display: id.email,
-        domain: "github",
-        sourceId: `gh:email:${login}`,
-        evidence: id.url ?? "",
-      });
+      // The profile's public email is the same field whether read off the
+      // rendered page or the API — skip the API copy when the page was scraped.
+      if (!webReadProfile(idSources?.emails?.[id.email.toLowerCase()] ?? [], profileUrl)) {
+        candidates.push({
+          signalType: "email",
+          norm: id.email.toLowerCase().trim(),
+          display: id.email,
+          domain: "github",
+          sourceId: `gh:email:${login}`,
+          evidence: id.url ?? "",
+        });
+      }
     }
     if (id?.twitterUsername) {
       candidates.push({
@@ -628,29 +706,49 @@ function computeInner(
         platform: "x",
       });
     }
-    // The GitHub login itself is a confirmed handle for this account.
-    candidates.push({
-      signalType: "handle",
-      norm: normalizeHandleKey(id.login),
-      display: id.login,
-      domain: "github",
-      sourceId: `gh:login:${login}`,
-      evidence: id.url ?? "",
-      platform: "github",
-    });
-    // Commit-author real names: distinct repos = independent git anchors.
-    for (const ca of id?.commitAuthors ?? []) {
-      const name = String(ca?.name ?? "").trim();
-      if (!name) continue;
-      const repo = String(ca?.repo ?? "");
+    // The GitHub login itself is a confirmed handle for this account — unless
+    // the web sweep already scraped that very profile page (same observation).
+    if (!webReadProfile(webUrlsForHandle("github", login), profileUrl)) {
       candidates.push({
-        signalType: "real_name",
-        norm: normalizeName(name),
-        display: name,
+        signalType: "handle",
+        norm: normalizeHandleKey(id.login),
+        display: id.login,
         domain: "github",
-        sourceId: repo ? `gh:commit:${repo}` : `gh:commit:${login}`,
-        evidence: repo ? `https://github.com/${repo}` : "",
+        sourceId: `gh:login:${login}`,
+        evidence: id.url ?? "",
+        platform: "github",
       });
+    }
+    // Commit-author real names: distinct repos = independent git anchors.
+    // Commit-author EMAILS too: git config leaks the address the person commits
+    // under, which is frequently NOT the profile's public email — it was
+    // dropped here entirely (it reached the identifier lists but never a
+    // corroboration cluster).
+    for (const ca of id?.commitAuthors ?? []) {
+      const repo = String(ca?.repo ?? "");
+      const anchor = repo ? `gh:commit:${repo}` : `gh:commit:${login}`;
+      const name = String(ca?.name ?? "").trim();
+      if (name) {
+        candidates.push({
+          signalType: "real_name",
+          norm: normalizeName(name),
+          display: name,
+          domain: "github",
+          sourceId: anchor,
+          evidence: repo ? `https://github.com/${repo}` : "",
+        });
+      }
+      const caEmail = String(ca?.email ?? "").toLowerCase().trim();
+      if (caEmail && !isContentlessEmail(caEmail)) {
+        candidates.push({
+          signalType: "email",
+          norm: caEmail,
+          display: caEmail,
+          domain: "github",
+          sourceId: anchor.replace("gh:commit:", "gh:commit-email:"),
+          evidence: repo ? `https://github.com/${repo}` : "",
+        });
+      }
     }
   }
 
@@ -661,17 +759,27 @@ function computeInner(
     const p = r.profile;
     if (!p) continue;
     const norm = normalizeHandleKey(p.screenName);
+    if (norm) twitterHandleCreated.set(norm, p.createdAtISO ?? "");
+    if (unlinkedMatch && sameUsername(p.screenName)) continue;
     if (norm) {
-      twitterHandleCreated.set(norm, p.createdAtISO ?? "");
-      candidates.push({
-        signalType: "handle",
-        norm,
-        display: p.screenName,
-        domain: "twitter",
-        sourceId: `tw:profile:${p.screenName.toLowerCase()}`,
-        evidence: `https://x.com/${p.screenName}`,
-        platform: "x",
-      });
+      // Same rule as the GitHub API: an X profile page the web sweep already
+      // scraped makes this API read the same observation through a second pipe.
+      const alreadyRead = webReadProfile(
+        webUrlsForHandle("x", p.screenName),
+        `https://x.com/${p.screenName}`,
+        `https://twitter.com/${p.screenName}`,
+      );
+      if (!alreadyRead) {
+        candidates.push({
+          signalType: "handle",
+          norm,
+          display: p.screenName,
+          domain: "twitter",
+          sourceId: `tw:profile:${p.screenName.toLowerCase()}`,
+          evidence: `https://x.com/${p.screenName}`,
+          platform: "x",
+        });
+      }
     }
     // Display name → real_name candidate (multi-token names that don't echo
     // the handle — the "0x handle with an Indian-name display name" signature).
@@ -703,6 +811,8 @@ function computeInner(
     for (const alt of r.altCandidates) {
       const altNorm = normalizeHandleKey(alt.profile.screenName);
       if (!altNorm) continue;
+      // An alt candidate is a FOLLOW-GRAPH observation ("this account follows
+      // it"), a different fact from a scraped profile page — never a duplicate.
       candidates.push({
         signalType: "handle",
         norm: altNorm,
@@ -745,6 +855,7 @@ function computeInner(
       continue;
     }
     for (const u of srcs.slice(0, 3)) {
+      if (isUnlinkedProfile(u) || webReadProfile(idSources?.emails?.[e.toLowerCase()] ?? [], u)) continue;
       candidates.push({
         signalType: "email",
         norm: e.toLowerCase().trim(),
@@ -811,10 +922,9 @@ function computeInner(
   // Build a merged DirectIdentifiers handle list from all handle candidates,
   // then rank it once; attribute each ranked cluster's sources back by
   // membership on normalizeHandleKey.
-  // Platform de-conflation: `platform` carries the REAL platform (github, x,
-  // discord, …), never the arrival pipe — a handle scraped on github.com via
-  // the web sweep AND read via the GitHub REST API is ONE platform through two
-  // pipes and must not earn the cross-platform cluster bonus. Reddit-domain
+  // `platform` is the account platform, not the arrival pipe. Reading a
+  // GitHub profile via the scraper and REST API is one platform and one read
+  // for the overlapping fields, not two. Reddit-domain
   // handle sources (corpus mentions, disclosure findings) attach to clusters
   // directly below and are deliberately excluded here so platform diversity
   // never sees them.
@@ -843,14 +953,17 @@ function computeInner(
     if (!norm || norm === normalizeHandleKey(username)) continue; // drop audited handle
     const acc = findOrCreate("handle", norm, r.handle, "web");
     acc.rawValues = new Set([...acc.rawValues, ...r.variants]);
-    for (const s of handleSources.get(norm) ?? []) {
-      addToCluster(acc, s.domain, s.sourceId, s.evidence);
+    for (const key of new Set(r.variants.map(normalizeHandleKey))) {
+      for (const s of handleSources.get(key) ?? []) {
+        addToCluster(acc, s.domain, s.sourceId, s.evidence);
+      }
     }
     // Bridge / cross-platform cluster tier earns a corroboration bonus.
     if (r.tier === "bridge" || r.tier === "cross-platform cluster") {
       acc.tier = r.tier;
+      acc.bridgeConfidence = r.bridgeConfidence;
     }
-      if (acc.evidence.length === 0) {
+    if (acc.evidence.length === 0) {
       for (const u of r.urls.slice(0, 3)) acc.evidence.push(u);
     }
   }
@@ -890,7 +1003,7 @@ function computeInner(
         addToCluster(
           acc,
           "reddit",
-          `corpus:${permalink || i}`,
+          permalink ? `permalink:${permalink}` : `corpus:${i}`,
           permalink || mentionSnippet(text, hit),
         );
       }
@@ -984,9 +1097,9 @@ function computeInner(
       const freemail = webSweep?.identifierSources?.freemail?.[email] ?? true;
       if (!freemail) extra += 1; // custom-domain email: stronger anchor
     }
-    if (fc.signalType === "handle") {
-      const tier = acc.tier;
-      if (tier === "bridge" || tier === "cross-platform cluster") extra += 1;
+    if (fc.signalType === "handle" && acc.tier) {
+      // Weighted by the sweep's own bridge confidence — see bridgeTierBonus.
+      extra += bridgeTierBonus(acc.tier, acc.bridgeConfidence);
     }
     if (extra !== 0) {
       const recalced = calibrateConfidence(fc.sourceBreakdown, extra);
@@ -1201,9 +1314,8 @@ function signalValuesOverlap(
       const b = nameTokens(newValue);
       if (a.length === 0 || b.length === 0) return false;
       const shared = a.filter((t) => b.includes(t));
-      // ≥2 shared tokens, or a single ≥3-char token shared (fits "John Doe"
-      // + "John A. Doe" and a lone surname match).
-      return shared.length >= 2 || (shared.length === 1 && shared[0].length >= 3);
+      // A shared first or last name is not corroboration of a full name.
+      return shared.length >= 2 || normalizeName(existingValue) === normalizeName(newValue);
     }
     case "age": {
       const pa = parseAge(existingValue);

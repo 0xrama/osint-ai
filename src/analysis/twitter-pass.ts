@@ -36,6 +36,7 @@ import {
   extractDirectIdentifiers,
   extractEmails,
   extractSocialHandles,
+  mentionsHandleToken,
   normalizeHandleKey,
   type DirectIdentifiers,
 } from "./extract.ts";
@@ -369,10 +370,6 @@ export async function fetchTwitterUserTweets(
  * Triage: alt-account ranking over the following list (pure)
  * ──────────────────────────────────────────────────────────────────────── */
 
-function escapeRe(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** Classic Levenshtein edit distance (no deps). */
 export function levenshtein(a: string, b: string): number {
   const m = a.length;
@@ -494,12 +491,13 @@ export function rankAltCandidates(
       reasons.push(`display name "${p.name}" looks like a real name`);
     }
 
-    // 3. Bio mentions a known handle (word-boundary token match) — an
-    // explicit self-reference ("alt of fixtureveil"), stronger than a name echo.
+    // 3. Bio mentions a known handle as a standalone token — an explicit
+    // self-reference ("alt of fixtureveil", "used to be @fixtureveil"),
+    // stronger than a name echo. Canonical rule from extract.ts (the sweep's
+    // old private copy missed every `@handle` form).
     for (const kh of knownRaws) {
       if (!kh) continue;
-      const re = new RegExp(`(^|[^\\w@])${escapeRe(kh)}(?![\\w])`, "i");
-      if (re.test(p.bio)) {
+      if (mentionsHandleToken(p.bio, kh)) {
         score += 3;
         reasons.push(`bio mentions "${kh}"`);
         break;

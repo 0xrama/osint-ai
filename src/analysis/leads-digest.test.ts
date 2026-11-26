@@ -107,7 +107,7 @@ describe("renderSubAgentLeadsDigest", () => {
 
     const out = renderSubAgentLeadsDigest({ username: "fixtureveil", webSweep: sweep, gitHub: gh, twitter: tw });
 
-    expect(out).toContain("=== DETERMINISTIC LEADS (verified by pre-analysis passes — ground truth) ===");
+    expect(out).toContain("=== DETERMINISTIC LEADS (observations, not verified attribution) ===");
     expect(out.indexOf("BRIDGE OWNERS")).toBeLessThan(out.indexOf("CROSS-PLATFORM CLUSTERS"));
     expect(out.indexOf("CROSS-PLATFORM CLUSTERS")).toBeLessThan(out.indexOf("EMAILS"));
     expect(out.indexOf("EMAILS")).toBeLessThan(out.indexOf("GITHUB IDENTITIES WITH LEAKS"));
@@ -117,7 +117,7 @@ describe("renderSubAgentLeadsDigest", () => {
     // Bridge owner: handle, tier, platforms, one URL, current-identity framing.
     expect(out).toContain("- fixturenew [tier: bridge; github]");
     expect(out).toContain("https://github.com/fixturenew");
-    expect(out).toContain("CURRENT identity");
+    expect(out).toContain("verify common ownership");
 
     // Cluster: handle + platforms.
     expect(out).toContain("- clusterhandle — gitlab, x");

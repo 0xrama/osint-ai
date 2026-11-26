@@ -114,9 +114,12 @@ describe("identity graph: subject fusion", () => {
 
     const anchor = graph.edges.find((e) => e.kind === "anchor-rename");
     expect(anchor).toBeDefined();
-    expect(anchor!.from).toBe("handle:dirpage");
+    expect(anchor!.from).toBe("handle:fixturenew");
     expect(anchor!.to).toBe("handle:fixtureveil");
     expect(anchor!.strength).toBe(1.0);
+    const subject = graph.persons.find((p) => p.isSubject)!;
+    expect(subject.handleNodes).toContain("handle:fixturenew");
+    expect(subject.handleNodes).not.toContain("handle:dirpage");
   });
 });
 
@@ -146,7 +149,53 @@ describe("identity graph: namesakes", () => {
     expect(block).toContain("namesake");
     expect(block).toContain("fixturefan");
     const promptCtx = renderIdentityGraphContextForPrompt(graph, "fixtureveil");
-    expect(promptCtx).toContain("NOT u/fixtureveil");
+    expect(promptCtx).toContain("not attributed to u/fixtureveil");
+  });
+
+  test("a display name annotates both groups without merging them", () => {
+    const github = (login: string) => ({
+      login, url: `https://github.com/${login}`, name: "Alex Silva", commitAuthors: [],
+      commitStats: { scanned: 0, attributed: 0, excluded: 0 },
+    });
+    const graph = buildIdentityGraph({
+      username: "fixtureveil",
+      webSweep: makeSweep({ bridgeEvidence: {
+        fixturenew: [{ url: "https://github.com/fixturenew", snippet: "Previously fixtureveil", target: "fixtureveil" }],
+      } }),
+      gitHub: makeGitHub({ identities: [github("fixturenew"), github("stranger99")] }),
+    });
+    const subject = graph.persons.find((p) => p.isSubject)!;
+    const unlinked = graph.persons.find((p) => p.handleNodes.includes("handle:stranger99"))!;
+    expect(subject.handleNodes).not.toContain("handle:stranger99");
+    expect(unlinked.isSubject).toBe(false);
+    expect(subject.nameNodes).toEqual(unlinked.nameNodes);
+    expect(subject.nameNodes).toEqual(["name:alex silva"]);
+  });
+
+  test("an off-Reddit username match does not attach profile fields to the audited account", () => {
+    const graph = buildIdentityGraph({
+      username: "fixtureveil",
+      gitHub: makeGitHub({ identities: [{
+        login: "fixtureveil", url: "https://github.com/fixtureveil", name: "Alex Silva",
+        email: "fixtureveil@fixture.test", commitAuthors: [], commitStats: { scanned: 0, attributed: 0, excluded: 0 },
+      }] }),
+    });
+    const subject = graph.persons.find((p) => p.isSubject)!;
+    expect(subject.handleNodes).toEqual(["handle:fixtureveil"]);
+    expect(subject.nameNodes).toEqual([]);
+    expect(subject.emailNodes).toEqual([]);
+    expect(graph.persons.find((p) => !p.isSubject)?.nameNodes).toEqual(["name:alex silva"]);
+  });
+
+  test("a low-confidence bridge stays in the graph without merging accounts", () => {
+    const graph = buildIdentityGraph({
+      username: "fixtureveil",
+      webSweep: makeSweep({ bridgeEvidence: {
+        fixturefan: [{ url: "https://fixturefan.example", snippet: "One mention of fixtureveil", target: "fixtureveil", confidence: 0.5 }],
+      } }),
+    });
+    expect(graph.edges.find((e) => e.kind === "rename")?.strength).toBe(0.5);
+    expect(graph.persons.find((p) => p.isSubject)?.handleNodes).toEqual(["handle:fixtureveil"]);
   });
 });
 
@@ -197,6 +246,17 @@ describe("identity graph: corpus disclosures", () => {
     expect(disclosure!.kind).toBe("disclosure");
     expect(disclosure!.strength).toBe(0.8);
     expect(disclosure!.evidence).toContain("https://reddit.com/r/c/comments/1");
+  });
+
+  test("mentioning another account is not a disclosure", () => {
+    const graph = buildIdentityGraph({
+      username: "fixtureveil",
+      webSweep: makeSweep({ identifiers: {
+        emails: [], socialHandles: [{ platform: "github", handle: "fixturenew", url: "https://github.com/fixturenew" }],
+      } }),
+      corpusTexts: [{ text: "I saw @fixturenew mention their new project." }],
+    });
+    expect(graph.edges.some((e) => e.kind === "disclosure")).toBe(false);
   });
 
   test("URL fragments (/handle/i/x) do NOT create disclosure edges", () => {

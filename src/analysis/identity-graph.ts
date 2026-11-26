@@ -22,9 +22,9 @@
  * truth instead of string similarity vibes.
  *
  * Design choices worth knowing:
- *   - One handle node per SEPARATOR-normalized key (john.doe ≈ john_doe ≈
- *     johndoe), mirroring the sweep's clustering. Cross-platform reuse of a
- *     handle string is expressed by the node's `platforms[]`, NOT by edges —
+ *   - One handle node per separator-normalized lead, except the audited
+ *     Reddit account is kept distinct from off-Reddit username matches.
+ *     Cross-platform reuse of a handle string is expressed by the node's `platforms[]`, NOT by edges —
  *     an edge exists only when there is EVIDENCE of a relationship (a
  *     bridge, a drift spelling, a disclosure, a profile field).
  *   - Divergence from `rankHandles`: the sweep merges drift spellings
@@ -34,16 +34,20 @@
  *     merged row. `rankHandles` still runs over the merged universe so node
  *     display spellings match the sweep's chosen (most-seen) variant.
  *   - Merge policy for persons: edges with strength ≥ 0.6 fuse nodes, EXCEPT
- *     `site-of` — a profile link proves the site belongs to the handle's
- *     owner but sites are too cheap to merge identities around. `name-of`
- *     DOES merge at 0.8: a real-name leak on a platform profile is a strong
- *     person-level join.
+ *     `site-of` and `name-of`. Sites and names are annotations: two accounts
+ *     reporting the same name or linking to the same site are not necessarily
+ *     owned by the same person.
  *   - Disclosure edges point AT the audited-username node: the subject
  *     verbally disclosed the handle in their own corpus, which ties that
  *     handle to the audited identity.
  */
 
-import { normalizeHandleKey, type DirectIdentifiers, type SocialHandle } from "./extract.ts";
+import {
+  findHandleToken,
+  normalizeHandleKey,
+  type DirectIdentifiers,
+  type SocialHandle,
+} from "./extract.ts";
 import { isDriftVariant } from "./handle-drift.ts";
 import { rankHandles, type WebSweepResult } from "./web-sweep.ts";
 import type { GitHubPassResult } from "./github-pass.ts";
@@ -165,19 +169,6 @@ function looksLikeRealName(name: string, handle: string): boolean {
  * Small utilities
  * ──────────────────────────────────────────────────────────────────────── */
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** Word-boundary token match that rejects URL-fragment false positives
- * (`/handle/i/x`, `?id=handle`): the char before must not be a word char or
- * a URL metachar, and the char after must not be a word char. */
-function mentionsHandleToken(text: string, handle: string): number {
-  const re = new RegExp(`(^|[^\\w/=&?])(${escapeRegExp(handle)})(?![\\w])`, "i");
-  const m = re.exec(text);
-  return m ? m.index + m[1].length : -1;
-}
-
 function snippetAround(text: string, idx: number, len: number, radius = 60): string {
   const start = Math.max(0, idx - radius);
   const end = Math.min(text.length, idx + len + radius);
@@ -215,9 +206,14 @@ const STRENGTH = {
   siteOf: 0.7,
 } as const;
 
-/** Edges below this strength never fuse nodes; `site-of` never fuses. */
+/** Names and sites may be shared across components; neither can join accounts. */
 const MERGE_MIN_STRENGTH = 0.6;
-const NON_MERGING_KINDS = new Set<IdentityGraphEdgeKind>(["site-of"]);
+const NON_MERGING_KINDS = new Set<IdentityGraphEdgeKind>(["site-of", "name-of"]);
+
+function mergesAccounts(edge: IdentityGraphEdge): boolean {
+  return edge.strength >= MERGE_MIN_STRENGTH && !NON_MERGING_KINDS.has(edge.kind)
+    && !(edge.kind === "email-of" && edge.strength === STRENGTH.emailLocalPart);
+}
 
 /* ────────────────────────────────────────────────────────────────────────
  * Graph construction
@@ -256,6 +252,11 @@ interface HandleBucket {
 export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
   const auditedKey = normalizeHandleKey(input.username);
   const auditedId = `handle:${auditedKey}`;
+  const externalMatchKey = usernameMatchNodeId(input.username).slice("handle:".length);
+  const bucketKey = (platform: string, handle: string): string => {
+    const key = normalizeHandleKey(handle);
+    return key === auditedKey && platform !== "reddit" ? externalMatchKey : key;
+  };
   const sweep = input.webSweep;
 
   /* ── 1. Merged raw handle universe ───────────────────────────────────
@@ -278,7 +279,7 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
     for (const [owner, entries] of Object.entries(sweep.bridgeEvidence)) {
       pushRaw("web", owner, entries[0]?.url ?? "");
       for (const e of entries) {
-        if (e.target) pushRaw("web", e.target, e.url);
+        if (e.target && normalizeHandleKey(e.target) !== auditedKey) pushRaw("web", e.target, e.url);
         if (e.anchorTarget) pushRaw("web", e.anchorTarget, e.url);
       }
     }
@@ -298,7 +299,7 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
   /* ── 2. Buckets by normalized key (one node per bucket) ─────────────── */
   const buckets = new Map<string, HandleBucket>();
   for (const h of rawDeduped) {
-    const key = normalizeHandleKey(h.handle);
+    const key = bucketKey(h.platform, h.handle);
     if (!key) continue;
     let b = buckets.get(key);
     if (!b) {
@@ -431,17 +432,19 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
   // clusters would collapse drift owners into their target and self-loop).
   if (sweep?.bridgeEvidence) {
     for (const [ownerRaw, entries] of Object.entries(sweep.bridgeEvidence)) {
-      const owner = handleNodes.get(normalizeHandleKey(ownerRaw));
-      if (!owner) continue;
+      const owner = handleNodes.get(bucketKey("web", ownerRaw));
       for (const e of entries) {
         const target = handleNodes.get(normalizeHandleKey(e.target ?? input.username));
         if (!target) continue;
         const isAnchor = e.kind === "anchor-rename";
+        // The page publishing a link is not necessarily the account it links to.
+        const current = isAnchor ? handleNodes.get(bucketKey("web", e.anchorTarget ?? "")) : owner;
+        if (!current) continue;
         addEdge(
-          owner.id,
+          current.id,
           target.id,
           isAnchor ? "anchor-rename" : "rename",
-          isAnchor ? STRENGTH.anchorRename : STRENGTH.rename,
+          e.confidence ?? (isAnchor ? STRENGTH.anchorRename : STRENGTH.rename),
           [e.url],
         );
       }
@@ -464,13 +467,15 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
   // over every spelling variant; URL fragments (/handle/i/x) never match.
   if (input.corpusTexts?.length) {
     for (const [key, node] of handleNodes) {
-      if (key === auditedKey || key.length < 4 || isReservedKey(key)) continue;
+      if (key === auditedKey || key === externalMatchKey || key.length < 4 || isReservedKey(key)) continue;
       const variants = buckets.get(key)?.variants ?? [node.value];
       const evidence: string[] = [];
       for (const item of input.corpusTexts) {
         for (const variant of variants) {
-          const idx = mentionsHandleToken(item.text, variant);
-          if (idx >= 0) {
+          const idx = findHandleToken(item.text, variant);
+          const prefix = idx < 0 ? "" : item.text.slice(Math.max(0, idx - 80), idx);
+          // A reference to someone else's username is not a disclosure.
+          if (idx >= 0 && /\b(?:my\s+(?:alt|handle|account|username|github|discord|twitter|instagram)(?:\s+(?:account|handle|username))?(?:\s+is)?|i\s+(?:post as|go by|used to be))\s*[:=@]?\s*(?:u\/|@)?$/i.test(prefix)) {
             evidence.push(item.permalink ?? snippetAround(item.text, idx, variant.length));
             break;
           }
@@ -485,7 +490,7 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
 
   // 5d. GitHub profile/commit fields: login → email (0.9), name (0.8), site (0.7).
   for (const gh of input.gitHub?.identities ?? []) {
-    const loginNode = handleNodes.get(normalizeHandleKey(gh.login));
+    const loginNode = handleNodes.get(bucketKey("github", gh.login));
     if (!loginNode) continue;
     const emails = new Set([gh.email ?? "", ...gh.commitAuthors.map((a) => a.email)].filter(Boolean));
     for (const e of emails) {
@@ -509,7 +514,7 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
   for (const res of input.twitter?.results ?? []) {
     const p = res.profile;
     if (!p) continue;
-    const node = handleNodes.get(normalizeHandleKey(p.screenName));
+    const node = handleNodes.get(bucketKey("x", p.screenName));
     if (!node) continue;
     const profileUrl = `https://x.com/${p.screenName}`;
     if (p.name && looksLikeRealName(p.name, p.screenName)) {
@@ -558,7 +563,7 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
     if (ra !== rb) parent.set(ra, rb);
   };
   for (const e of edges) {
-    if (e.strength >= MERGE_MIN_STRENGTH && !NON_MERGING_KINDS.has(e.kind)) union(e.from, e.to);
+    if (mergesAccounts(e)) union(e.from, e.to);
   }
   const components = new Map<string, string[]>();
   for (const n of nodes) {
@@ -574,9 +579,8 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
     const sorted = [...members].sort();
     const memberSet = new Set(sorted);
     const internal = edges.filter((e) => memberSet.has(e.from) && memberSet.has(e.to));
-    const eligible = internal.filter(
-      (e) => e.strength >= MERGE_MIN_STRENGTH && !NON_MERGING_KINDS.has(e.kind),
-    );
+    const names = [...new Set(edges.filter((e) => e.kind === "name-of" && memberSet.has(e.from)).map((e) => e.to))].sort();
+    const eligible = internal.filter(mergesAccounts);
     const isSubject = memberSet.has(auditedId);
     // Singleton components are persons only when they are the subject or a
     // multi-platform handle (a namesake cluster); single-platform strays are
@@ -585,10 +589,11 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
     const isPerson =
       isSubject ||
       internal.length > 0 ||
+      names.length > 0 ||
       sorted.length > 1 ||
-      (singleHandle && (nodeById.get(sorted[0])?.platforms.length ?? 0) >= 2);
+      (singleHandle && (sorted[0] === `handle:${externalMatchKey}` || (nodeById.get(sorted[0])?.platforms.length ?? 0) >= 2));
     if (!isPerson) continue;
-    const hasBridgeOwner = internal.some(
+    const hasBridgeOwner = eligible.some(
       (e) => (e.kind === "rename" || e.kind === "anchor-rename") && memberSet.has(e.from),
     );
     const kinds = new Set(eligible.map((e) => e.kind));
@@ -598,7 +603,7 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
       id: `person:${sorted[0]}`,
       handleNodes: sorted.filter((id) => id.startsWith("handle:")),
       emailNodes: sorted.filter((id) => id.startsWith("email:")),
-      nameNodes: sorted.filter((id) => id.startsWith("name:")),
+      nameNodes: names,
       confidence,
       strongestEdge: internal.reduce((max, e) => Math.max(max, e.strength), 0),
       isSubject,
@@ -612,6 +617,17 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
 /* ────────────────────────────────────────────────────────────────────────
  * Rendering
  * ──────────────────────────────────────────────────────────────────────── */
+
+/** Keep exact off-Reddit username matches inspectable without treating them as subject accounts. */
+function usernameMatchNodeId(username: string): string {
+  return `handle:external:${normalizeHandleKey(username)}`;
+}
+
+/** True when the graph discovered an exact external match but found no path to the audited account. */
+export function hasUnlinkedUsernameMatch(graph: IdentityGraph, username: string): boolean {
+  const id = usernameMatchNodeId(username);
+  return graph.nodes.some((n) => n.id === id) && !graph.persons.some((p) => p.isSubject && p.handleNodes.includes(id));
+}
 
 function shortValue(id: string, nodeById: Map<string, IdentityGraphNode>): string {
   return nodeById.get(id)?.value ?? id;
@@ -651,7 +667,7 @@ export function renderIdentityGraphBlock(graph: IdentityGraph, username: string)
   lines.push("## Identity Graph");
   lines.push("");
   lines.push(
-    `*Person-level fusion computed deterministically from the pass results (rename bridges, handle clusters and drift, corpus disclosures, GitHub/Twitter profile fields). Every identifier below carries its fusion evidence; separate persons are explicitly NOT u/${username}.*`,
+    `*Candidate identity groups computed from the pass results. A separate group is not established as belonging to u/${username}; a connection is only as reliable as its evidence.*`,
   );
   lines.push("");
   lines.push(`### Subject person — u/${username} (confidence: ${subject.confidence})`);
@@ -663,7 +679,7 @@ export function renderIdentityGraphBlock(graph: IdentityGraph, username: string)
   }
   for (const id of subject.emailNodes) lines.push(`- Email \`${nodeById.get(id)?.value ?? id}\``);
   for (const id of subject.nameNodes) lines.push(`- Name **${nodeById.get(id)?.value ?? id}**`);
-  const sites = internalEdges
+  const sites = graph.edges
     .filter((e) => e.kind === "site-of" && memberSet.has(e.from))
     .map((e) => nodeById.get(e.to)?.value)
     .filter((v): v is string => Boolean(v));
@@ -678,7 +694,7 @@ export function renderIdentityGraphBlock(graph: IdentityGraph, username: string)
   const namesakes = graph.persons.filter((p) => !p.isSubject);
   if (namesakes.length > 0) {
     lines.push("");
-    lines.push("### Separate persons (namesake candidates) — NOT the subject");
+    lines.push("### Separate groups (namesake candidates) — not attributed to the subject");
     lines.push("");
     for (const p of namesakes) {
       const parts: string[] = [];
@@ -734,13 +750,13 @@ export function renderIdentityGraphContextForPrompt(graph: IdentityGraph, userna
     );
 
   const lines: string[] = [];
-  lines.push("IDENTITY GRAPH (deterministic person fusion — ground truth):");
-  lines.push(`- Subject handles, current identity first: ${handles.join("; ")}`);
+  lines.push("IDENTITY GRAPH (deterministic candidate groups, not verified identities):");
+  lines.push(`- Subject component handle leads, bridge leads first: ${handles.join("; ")}`);
   if (emails.length > 0) lines.push(`- Subject emails: ${emails.join("; ")}`);
   if (names.length > 0) lines.push(`- Subject names: ${names.join("; ")}`);
   if (namesakes.length > 0) {
     lines.push(
-      `- Namesakes (NOT u/${username} — never attribute their activity, posts, or identifiers to the subject): ${namesakes.join("; ")}`,
+      `- Unlinked candidates (not attributed to u/${username}; require independent evidence before attributing): ${namesakes.join("; ")}`,
     );
   }
   return lines.join("\n");

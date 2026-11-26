@@ -13,14 +13,15 @@ and the deterministic age estimate.
 
 ## Triangulation fusion (`corroboration.ts`)
 
-1. **Corroboration consumes the identity graph** — the graph already fuses
-   handles into person entities and splits namesakes; corroboration still
-   clusters by signal value. Feed `graph.persons` in so a namesake's
-   observations can never corroborate the subject's clusters, and person-level
-   contradictions (this person's location vs that one's) become representable.
-2. **Email local-part confidence bonus** — the graph carries the local-part
-   join (`email-of` 0.6); corroboration does not yet boost an email↔handle
-   pair that matches it.
+1. **Extend person-scoped corroboration beyond username matches** — the
+   score now excludes fields tied to unlinked GitHub/X username matches.
+   The remaining observations still cluster by signal value. Carry
+   account-level provenance across all passes so unrelated observations
+   cannot contribute to subject clusters or create subject contradictions.
+2. **Validate email↔handle hints with independent provenance** — the graph
+   records a matching local part (`email-of` 0.6) but does not merge accounts
+   on that hint. Test how often independently sourced evidence supports
+   these joins before using them in calibration.
 
 ## LLM-boundary triangulation
 

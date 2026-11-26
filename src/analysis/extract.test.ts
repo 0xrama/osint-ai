@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { deobfuscateEmails, extractDirectIdentifiers, extractEmails, extractSocialHandles, renderModelMentionedBlock } from "./extract.ts";
+import { deobfuscateEmails, extractDirectIdentifiers, extractEmails, extractSocialHandles, findHandleToken, mentionsHandleToken, renderModelMentionedBlock } from "./extract.ts";
 
 describe("deterministic identifier extraction", () => {
   test("deobfuscates and filters common email false positives", () => {
@@ -61,5 +61,84 @@ describe("model-mentioned identifiers stay unverified and separate", () => {
     const deterministic = extractDirectIdentifiers(["real@gmail.com"], "u");
     const modelMentioned = extractDirectIdentifiers(["real@gmail.com"], "u");
     expect(renderModelMentionedBlock(modelMentioned, deterministic)).toBe("");
+  });
+});
+
+describe("canonical handle-mention rule (handleTokenSource)", () => {
+  const H = "fixtureveil";
+
+  test("standalone tokens count, including the @-mention form the sweep used to miss", () => {
+    for (const t of [
+      "Previously known as fixtureveil.",
+      "My old account is @fixtureveil, follow it.",
+      "Previously [fixtureveil] on reddit.",
+      "fixtureveil's old posts",
+      "I also post as u/fixtureveil on reddit.",
+    ]) {
+      expect(mentionsHandleToken(t, H)).toBe(true);
+    }
+  });
+
+  test("URL fragments and neighbouring handles do NOT count", () => {
+    for (const t of [
+      "imgur.com/fixtureveil/i/abc",
+      "tracking?id=fixtureveil&x=1",
+      "see /fixtureveil/i/x for the mirror",
+      "github.com/fixtureveil-01",
+      "old-fixtureveil was here",
+      "fixtureveil.dev",
+      "fixtureveil1",
+      "fixtureveil_alt",
+      "xfixtureveily",
+    ]) {
+      expect(mentionsHandleToken(t, H)).toBe(false);
+    }
+  });
+
+  test("findHandleToken returns the index of the handle itself (not the boundary or u/ prefix)", () => {
+    const at = "go @fixtureveil now";
+    expect(at.slice(findHandleToken(at, H))).toBe("fixtureveil now");
+    const u = "as u/fixtureveil on reddit";
+    expect(u.slice(findHandleToken(u, H))).toBe("fixtureveil on reddit");
+    expect(findHandleToken("nothing here", H)).toBe(-1);
+    expect(findHandleToken("@fixtureveil", "")).toBe(-1);
+  });
+});
+
+describe("extractor recall: scheme-less URLs and labelled @-handles", () => {
+  const key = (t: string) => extractSocialHandles(t).map((h) => `${h.platform}:${h.handle} ${h.url}`);
+
+  test("scheme-less profile URLs are extracted and canonicalized to https://", () => {
+    expect(key("GitHub: github.com/octocat")).toEqual(["github:octocat https://github.com/octocat"]);
+    // A sentence-ending period is prose, not part of the handle.
+    expect(key("find me on x.com/some_user.")).toEqual(["x:some_user https://x.com/some_user"]);
+  });
+
+  test("labelled bare @-handles are extracted; an unlabelled @ is not", () => {
+    expect(key("Twitter: @new_dev\nIG (@photo_dev)\ntelegram - @tg_dev\nand a bare @ambiguous")).toEqual([
+      "x:new_dev https://x.com/new_dev",
+      "instagram:photo_dev https://instagram.com/photo_dev",
+      "telegram:tg_dev https://t.me/tg_dev",
+    ]);
+  });
+
+  test("a host glued to a longer token is not a profile URL", () => {
+    expect(key("notgithub.com/nope pkg.github.io/nope2 user@x.com/nope3 path/t.me/nope4")).toEqual([]);
+  });
+
+  test("a URL whose path continues past the handle alphabet does not truncate into a false handle", () => {
+    expect(key("github.com/fixtureveil.dev x.com/foo-bar")).toEqual([]);
+  });
+
+  test("both forms of the same profile dedupe to one handle", () => {
+    expect(key("twitter @octocat and https://x.com/octocat")).toEqual(["x:octocat https://x.com/octocat"]);
+  });
+
+  test("platform route rejects still apply to the new forms", () => {
+    expect(key("twitter @home github.com/search")).toEqual([]);
+  });
+
+  test("full-URL behaviour is unchanged", () => {
+    expect(key("https://twitter.com/some_user/status/1")).toEqual(["x:some_user https://twitter.com/some_user"]);
   });
 });

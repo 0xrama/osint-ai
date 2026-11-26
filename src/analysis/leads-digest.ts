@@ -71,7 +71,7 @@ export function renderSubAgentLeadsDigest(input: LeadsDigestInput): string {
 
     const bridges = sorted.filter((r) => r.bridge).slice(0, 4);
     if (bridges.length > 0) {
-      lines.push("BRIDGE OWNERS — the subject's CURRENT identity handle(s): a page owned by this handle mentions the audited username (stale cross-reference from a handle rename).");
+      lines.push("BRIDGE OWNERS / TARGETS — candidate links based on mentions or profile links; verify common ownership.");
       for (const r of bridges) {
         lines.push(`- ${r.handle} [tier: ${r.tier}; ${r.platforms.join(", ")}] ${r.urls[0] ?? ""}`);
       }
@@ -80,7 +80,7 @@ export function renderSubAgentLeadsDigest(input: LeadsDigestInput): string {
 
     const clusters = sorted.filter((r) => !r.bridge && r.tier === "cross-platform cluster").slice(0, 4);
     if (clusters.length > 0) {
-      lines.push("CROSS-PLATFORM CLUSTERS — same handle reused on 2+ platforms (strong same-person signal):");
+      lines.push("CROSS-PLATFORM CLUSTERS — same handle reused on 2+ platforms (ownership not established):");
       for (const r of clusters) {
         lines.push(`- ${r.handle} — ${r.platforms.join(", ")}`);
       }
@@ -146,10 +146,9 @@ export function renderSubAgentLeadsDigest(input: LeadsDigestInput): string {
   if (lines.length === 0) return "";
 
   const header = [
-    "=== DETERMINISTIC LEADS (verified by pre-analysis passes — ground truth) ===",
-    "Use these as verified anchors: when corpus evidence you find (a handle, name,",
-    "employer, or location) matches a lead below, CONNECT it and cite the connection",
-    "explicitly. Do not re-derive these leads or speculate beyond them.",
+    "=== DETERMINISTIC LEADS (observations, not verified attribution) ===",
+    "Cite evidence for any proposed connection. A shared handle, name, employer, or",
+    "location is not sufficient on its own to establish common ownership.",
     "",
   ];
   const footer = ["=== END DETERMINISTIC LEADS ==="];
