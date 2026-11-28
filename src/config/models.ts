@@ -10,17 +10,15 @@
  *               The grunt work of finding the actual information. Cheap/fast.
  *   synthesis — the main final analysis: deep-mode synthesis agent AND the
  *               standard live agent (which produces the full report in one shot).
- *   ranking   — reserved tier (currently unused; previously the web-intel
- *               candidate-ranking pass, now handled inside the agents).
  *
- * Default split: gpt-5.4-mini for the sub-agent grunt work, gpt-5.5 for the
- * high-value synthesis and ranking steps. Override every role at once with
- * the OPENAI_MODEL env var, or edit MODEL_REGISTRY below to split differently.
+ * Default split: a fast model for the sub-agent grunt work, a stronger one for
+ * the high-value synthesis step. Override every role at once with the
+ * OPENAI_MODEL env var, or edit MODEL_REGISTRY below to split differently.
  */
 
 import { resolveProvider } from "../runtime/providers/index.ts";
 
-export type ModelRole = "subagent" | "synthesis" | "ranking";
+export type ModelRole = "subagent" | "synthesis";
 
 export const DEFAULT_SUBAGENT_MODEL = "deepseek-v4-flash";
 export const DEFAULT_STRONG_MODEL = "deepseek-v4-pro";
@@ -43,7 +41,6 @@ export const DEFAULT_ANTIGRAVITY_MODEL = "(antigravity default)";
 export const MODEL_REGISTRY: Record<ModelRole, string> = {
   subagent: DEFAULT_SUBAGENT_MODEL, // deep domain sub-agents + consolidation
   synthesis: DEFAULT_STRONG_MODEL, // main final analysis (deep synthesis + live agent)
-  ranking: DEFAULT_STRONG_MODEL, // reserved (currently unused)
 };
 
 /** The single default model id (used by resolveModel's fallback + status display). */
@@ -124,8 +121,6 @@ export function describeModels(): string {
     return `provider: openai · model: ${resolveModel()} (all roles, via OPENAI_MODEL)`;
   const sub = resolveModel("subagent");
   const syn = resolveModel("synthesis");
-  const rank = resolveModel("ranking");
-  const deduped = [...new Set([sub, syn, rank])];
-  if (deduped.length === 1) return `provider: openai · model: ${sub} (all roles)`;
-  return `provider: openai · models: subagent ${sub} · synthesis ${syn} · ranking ${rank}`;
+  if (sub === syn) return `provider: openai · model: ${sub} (all roles)`;
+  return `provider: openai · models: subagent ${sub} · synthesis ${syn}`;
 }

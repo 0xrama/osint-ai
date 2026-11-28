@@ -109,7 +109,6 @@ export function runCli(opts: CliRunOptions): Promise<string> {
 export abstract class CliClientBase implements LLMClient {
   abstract readonly label: string;
   abstract readonly model: string;
-  readonly supportsNativeTools = false;
   protected abstract runOnce(systemPrompt: string, stdin: string): Promise<string>;
 
   async complete(params: CompleteParams): Promise<string> {

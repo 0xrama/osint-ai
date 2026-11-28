@@ -67,7 +67,6 @@ function toOpenAIMessages(messages: LLMMessage[]): any[] {
 export class OpenAILLMClient implements LLMClient {
   readonly label = "openai";
   readonly model: string;
-  readonly supportsNativeTools = true;
   private readonly client: OpenAI;
 
   constructor(client: OpenAI, model: string) {

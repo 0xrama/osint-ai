@@ -88,7 +88,6 @@ describe("codex-cli model resolution", () => {
 
     expect(resolveModel("subagent")).toBe("gpt-5.5-codex");
     expect(resolveModel("synthesis")).toBe("gpt-5.5-codex");
-    expect(resolveModel("ranking")).toBe("gpt-5.5-codex");
     expect(describeModels()).toBe(
       "provider: codex-cli (/opt/osint-ai/codex) · model: gpt-5.5-codex · sandbox: workspace-write",
     );
@@ -105,7 +104,6 @@ describe("pi model resolution", () => {
 
     expect(resolveModel("subagent")).toBe("google/gemini-3.6-flash");
     expect(resolveModel("synthesis")).toBe("google/gemini-3.6-flash");
-    expect(resolveModel("ranking")).toBe("google/gemini-3.6-flash");
     expect(describeModels()).toBe(
       "provider: pi (/opt/pi/bin/pi) · model: google/gemini-3.6-flash · backend: google",
     );
@@ -122,7 +120,6 @@ describe("antigravity model resolution", () => {
 
     expect(resolveModel("subagent")).toBe("Gemini 3.7 Pro");
     expect(resolveModel("synthesis")).toBe("Gemini 3.7 Pro");
-    expect(resolveModel("ranking")).toBe("Gemini 3.7 Pro");
     expect(describeModels()).toBe(
       "provider: antigravity (/usr/local/bin/agy) · model: Gemini 3.7 Pro · effort: high",
     );

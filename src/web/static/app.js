@@ -908,7 +908,7 @@ function renderScanActivity() {
 		<div class="feed-item">
 			<div>
 				<strong>u/${escapeHtml(j.options.username)}</strong>
-				<small>${j.options.years}yr${j.options.web ? " · web" : ""} · ${formatDate(j.startedAt)}</small>
+				<small>${j.options.years}yr${j.options.web ? " · web" : ""}${j.options.twitter ? " · twitter" : ""} · ${formatDate(j.startedAt)}</small>
 			</div>
 			<span class="stamp ${j.status}">${j.status}</span>
 		</div>`,
@@ -1073,6 +1073,7 @@ async function submitScan(event) {
 		model: form.get("model"),
 		years: Number(form.get("years")),
 		web: form.has("web"),
+		twitter: form.has("twitter"),
 		json: form.has("json"),
 	};
 	$("#liveLog").innerHTML = "";

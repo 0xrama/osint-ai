@@ -48,6 +48,7 @@ interface ReportDetail {
 interface ScanRequest {
 	username?: string;
 	web?: boolean;
+	twitter?: boolean;
 	years?: number;
 	json?: boolean;
 	provider?: "auto" | Provider;
@@ -64,7 +65,7 @@ interface ScanLog {
 interface ScanJob {
 	id: string;
 	status: "queued" | "running" | "completed" | "failed";
-	options: Required<Pick<ScanRequest, "username" | "web" | "years" | "json">> & {
+	options: Required<Pick<ScanRequest, "username" | "web" | "twitter" | "years" | "json">> & {
 		provider: "auto" | Provider;
 		model: string;
 		subjectName: string;
@@ -297,6 +298,7 @@ function normalizeScanRequest(input: ScanRequest): ScanJob["options"] {
 	return {
 		username,
 		web: !!input.web,
+		twitter: !!input.twitter,
 		years,
 		json: !!input.json,
 		provider,
@@ -380,6 +382,7 @@ async function runScanJob(job: ScanJob): Promise<void> {
 			username: job.options.username,
 			years: job.options.years,
 			web: job.options.web,
+			twitter: job.options.twitter,
 			dataDir: DATA_DIR,
 			candidate,
 		}, callbacks);

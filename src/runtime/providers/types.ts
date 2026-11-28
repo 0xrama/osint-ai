@@ -68,8 +68,6 @@ export interface AgentStepResult {
 export interface LLMClient {
   readonly label: string;
   readonly model: string;
-  /** True when the provider speaks native function-calling (OpenAI shape). */
-  readonly supportsNativeTools: boolean;
   /** One-shot completion — sub-agents, consolidation, structured extraction. */
   complete(params: CompleteParams): Promise<string>;
   /** One step of the agent loop. */
