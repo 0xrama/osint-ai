@@ -498,11 +498,21 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	// 30–90s of independent network work that had no ordering requirement.
 	// Context blocks are collected here and joined in a FIXED order so the
 	// prompt is byte-identical regardless of completion order.
+	//
+	// Known consequence: probes and the archive pass are seeded from the sweep's
+	// handles as they stand BEFORE the alt-lead merge, so with the Twitter pass
+	// enabled an alt-lead handle is ranked and swept but not existence-probed.
+	// That is the price of overlapping the two most expensive passes; the
+	// alternate (probes after the Twitter closure) put 75 serial probes back on
+	// the critical path.
 	const [ghCtxText, twCtxText, probeCtx] = await Promise.all([
 		githubPhase(),
 		twitterPhase(),
 		probePhase(),
 	]);
+	// The alt-lead closure below can add GitHub identities; their context block
+	// is kept separately and appended in the same slot at assembly time.
+	let ghCtxExtra = "";
 
 	// ── Alt-lead loop closure (opt-in, needs Twitter results) ──
 	// The Twitter pass's alt-account candidates (0xfixture in fixturenew's
@@ -522,6 +532,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 				const extraGh = await runGitHubPass(altLeadHandles, {}, (msg) => { status(msg); log(msg); });
 				if (extraGh.identities.length > 0) {
 					gitHub = mergeGitHubPass(gitHub, extraGh);
+					ghCtxExtra = renderGitHubContextForPrompt(extraGh, username);
 					log(`[loop] GitHub pass over alt leads found ${extraGh.identities.length} identit(ies).`);
 				}
 			} catch (err: any) {
@@ -564,6 +575,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	let webContextText = [
 		webSweep ? renderWebContextForPrompt(webSweep) : "",
 		ghCtxText,
+		ghCtxExtra,
 		twCtxText,
 		probeCtx.probes,
 		probeCtx.archive,
