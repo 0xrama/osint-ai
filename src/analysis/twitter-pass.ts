@@ -250,7 +250,15 @@ function normalizeUserProfile(raw: any): TwitterUserProfile | null {
  * Availability probe (cached)
  * ──────────────────────────────────────────────────────────────────────── */
 
-let availabilityCache: { checkedAt: number; available: boolean; operator?: string } | null = null;
+/** Cached availability, keyed by the resolved binary: pointing TWITTER_CLI_BIN
+ *  at a different CLI (a different burner) must not reuse the previous
+ *  session's answer. */
+let availabilityCache: {
+  bin: string;
+  checkedAt: number;
+  available: boolean;
+  operator?: string;
+} | null = null;
 
 /**
  * True when the twitter-cli binary exists AND reports an authenticated
@@ -258,8 +266,10 @@ let availabilityCache: { checkedAt: number; available: boolean; operator?: strin
  * gates the whole pass on this, and the probe itself costs a network call.
  */
 export async function twitterAvailable(deps: TwitterDeps = {}): Promise<boolean> {
+  const bin = twitterBin();
   if (
     availabilityCache &&
+    availabilityCache.bin === bin &&
     Date.now() - availabilityCache.checkedAt < AVAILABILITY_TTL_MS
   ) {
     return availabilityCache.available;
@@ -272,6 +282,7 @@ export async function twitterAvailable(deps: TwitterDeps = {}): Promise<boolean>
     const available = env?.ok === true;
     const user = env?.data?.user;
     availabilityCache = {
+      bin,
       checkedAt: Date.now(),
       available,
       operator: user
@@ -279,7 +290,7 @@ export async function twitterAvailable(deps: TwitterDeps = {}): Promise<boolean>
         : undefined,
     };
   } catch {
-    availabilityCache = { checkedAt: Date.now(), available: false };
+    availabilityCache = { bin, checkedAt: Date.now(), available: false };
   }
   return availabilityCache?.available ?? false;
 }

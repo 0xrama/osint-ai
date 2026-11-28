@@ -213,12 +213,16 @@ function permalinkInCorpus(candidate: string, validPerms: Set<string>): boolean 
 
 /** Build a CorpusManifest from raw Reddit posts + comments (pre-filter). */
 export function buildCorpusManifest(
-  items: Array<{ body?: string; title?: string; permalink?: string }>,
+  items: Array<{ body?: string; selftext?: string; title?: string; permalink?: string }>,
 ): CorpusManifest {
   const texts: string[] = [];
   const permalinks = new Set<string>();
   for (const it of items) {
-    texts.push(`${it.body ?? ""} ${it.title ?? ""}`);
+    // COMMENTS carry `body`; POSTS carry `selftext`. Reading only `body` meant a
+    // post's self-text was invisible to the corpus: identifiers disclosed
+    // inside a post never reached the corpus collection, and any structured
+    // finding quoting a post was dropped as unsupported evidence.
+    texts.push(`${it.body ?? it.selftext ?? ""} ${it.title ?? ""}`);
     if (it.permalink) permalinks.add(normalizePermalinkForValidation(it.permalink));
   }
   return { texts, permalinks };
