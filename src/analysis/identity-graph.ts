@@ -49,6 +49,7 @@ import {
   type SocialHandle,
 } from "./extract.ts";
 import { isDriftVariant } from "./handle-drift.ts";
+import { isContentlessEmail, isSeededHandleWord, looksLikeRealName } from "./text-heuristics.ts";
 import { rankHandles, type WebSweepResult } from "./web-sweep.ts";
 import type { GitHubPassResult } from "./github-pass.ts";
 import type { TwitterPassResult } from "./twitter-pass.ts";
@@ -115,52 +116,11 @@ export interface IdentityGraphInput {
   corpusTexts?: Array<{ text: string; permalink?: string }>;
 }
 
-/* ────────────────────────────────────────────────────────────────────────
- * Local mirrors of module-private helpers
- * ──────────────────────────────────────────────────────────────────────── */
-
-/**
- * Mirror of web-sweep.ts `RESERVED_SEED_WORDS` (module-private there; this
- * file may not edit it). Platform plumbing ("github", "download", …) must
- * never become graph nodes: a node named `github` would word-match on every
- * page and manufacture fake edges wholesale. Keep in sync with web-sweep.ts.
- */
-const RESERVED_SEED_WORDS = new Set([
-  "github", "gitlab", "git", "twitter", "x", "instagram", "linkedin", "reddit",
-  "telegram", "youtube", "discord", "twitch", "medium", "substack", "tiktok",
-  "facebook", "threads", "mastodon", "bluesky", "bsky", "snapchat", "pinterest",
-  "download", "downloads", "trending", "trending_repos", "explore", "search",
-  "login", "signup", "signin", "home", "about", "contact", "blog", "docs",
-  "developer", "status", "events", "universe", "help", "support", "settings",
-  "notifications", "new", "org", "orgs", "com", "www", "app", "api", "mail",
-]);
-
-/** Mirror of web-sweep.ts `isSeededHandleWord` (same reserved-word hygiene). */
+/** Platform plumbing ("github", "download", …) must never become graph nodes:
+ * a node named `github` would word-match on every page and manufacture fake
+ * edges wholesale. */
 function isReservedKey(key: string): boolean {
-  return key.length < 3 || RESERVED_SEED_WORDS.has(key);
-}
-
-/** Mirror of github-pass.ts `isContentlessEmail` — GitHub-generated mailboxes
- * carry no identity and must not become email nodes. */
-function isContentlessEmail(email: string): boolean {
-  return /^((noreply|no-reply|donotreply)@|[^@]{0,2}@)|users\.noreply\.github\.com$/i.test(email);
-}
-
-/**
- * Mirror of twitter-pass.ts `nameLooksReal`: ≥2 alphabetic tokens, at least
- * one capitalized, and not just the handle re-spelled. "Rohan Sharma" yes;
- * "0x crypto whale" no. Used so Twitter display-name edges only fire for
- * names that actually look like a person.
- */
-function looksLikeRealName(name: string, handle: string): boolean {
-  const tokens = name
-    .split(/\s+/)
-    .map((t) => t.replace(/[^A-Za-zÀ-ž'-]/g, ""))
-    .filter((t) => t.length >= 2);
-  if (tokens.length < 2) return false;
-  const stem = normalizeHandleKey(handle);
-  if (tokens.join("").toLowerCase() === stem) return false;
-  return tokens.some((t) => /^[A-ZÀ-Ž]/.test(t));
+  return isSeededHandleWord(key);
 }
 
 /* ────────────────────────────────────────────────────────────────────────

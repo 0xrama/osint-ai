@@ -42,6 +42,7 @@ import type { GitHubPassResult, GitHubIdentity } from "./github-pass.ts";
 import { isReclaimedHandle, type TwitterPassResult } from "./twitter-pass.ts";
 import type { StructuredFindings, Finding, FindingCategory } from "./findings.ts";
 import { buildVerdict, emptyVerdict, isStrongIdentitySignal, type AuditVerdict, type Contradiction } from "./evidence.ts";
+import { isContentlessEmail } from "./text-heuristics.ts";
 
 /** The entity dimensions we cluster independent signals around. */
 export type SignalType =
@@ -224,15 +225,6 @@ export function parseAge(raw: string): number | [number, number] | null {
 /** Bound a number to [lo, hi]. */
 export function clamp(n: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, n));
-}
-
-/** GitHub-generated emails carry no identity — never cluster them. */
-function isContentlessEmail(email: string): boolean {
-  return (
-    /@users\.noreply\.github\.com$/i.test(email) ||
-    /@bots\.noreply\.github\.com$/i.test(email) ||
-    /^dependabot\[bot\]@/i.test(email)
-  );
 }
 
 /* ────────────────────────────────────────────────────────────────────────

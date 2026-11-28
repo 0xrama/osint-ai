@@ -42,6 +42,7 @@ import {
 } from "./extract.ts";
 import { generateDriftVariants, isDriftVariant } from "./handle-drift.ts";
 import { followWebsite } from "./site-follower.ts";
+import { looksLikeRealName } from "./text-heuristics.ts";
 
 /* Drift machinery now lives in handle-drift.ts (shared with the web sweep's
  * clustering + snowball seeding); re-exported here so existing imports of
@@ -398,22 +399,9 @@ function commonPrefixLength(a: string, b: string): number {
   return i;
 }
 
-/**
- * Does a display name look like a real person's name (not a handle echo)?
- * ≥2 alphabetic tokens, at least one properly capitalized, and not just the
- * handle re-spelled. "Rohan Sharma" yes; "0x crypto whale" no; "rohan" no.
- */
-function nameLooksReal(name: string, screenName: string): boolean {
-  const tokens = name
-    .split(/\s+/)
-    .map((t) => t.replace(/[^A-Za-zÀ-ž'-]/g, ""))
-    .filter((t) => t.length >= 2);
-  if (tokens.length < 2) return false;
-  const stem = screenName.replace(/[._-]+/g, "").toLowerCase();
-  if (tokens.join("").toLowerCase() === stem) return false;
-  if (tokens.every((t) => t.toLowerCase() === screenName.toLowerCase())) return false;
-  return tokens.some((t) => /^[A-ZÀ-Ž]/.test(t));
-}
+/** Display names that read as a real person's name (shared predicate — the
+ * identity graph must agree with this pass about what a real name is). */
+const nameLooksReal = looksLikeRealName;
 
 export interface TriageOptions {
   /** All known handles for this investigation (audited username + seeds). */

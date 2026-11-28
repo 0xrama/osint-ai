@@ -48,6 +48,9 @@ import {
 } from "./extract.ts";
 import { generateDriftVariants, groupDriftKeys } from "./handle-drift.ts";
 import { followWebsite } from "./site-follower.ts";
+import { RESERVED_SEED_WORDS, isSeededHandleWord } from "./text-heuristics.ts";
+
+export { RESERVED_SEED_WORDS, isSeededHandleWord };
 
 /** One stale-cross-reference edge: the page at `url` (owned by the bridge
  * owner this entry is keyed under) mentions `target` (the old/known handle).
@@ -131,27 +134,36 @@ export function sweepCapable(): boolean {
   return isFirecrawlConfigured();
 }
 
-/** Fixed battery of platform-targeted queries for the audited username.
- * Platform coverage mirrors extract.ts SOCIAL_PATTERNS: every platform the
- * extractor can read identifiers off must also be SEARCHED here, or a hit on
- * that platform never fires and the page is never scraped. */
+/** Profile-root hosts to site:-search. ONE list, deliberately mirroring
+ * extract.ts SOCIAL_PATTERNS: every platform the extractor can read identifiers
+ * off must also be searched, or a hit on that platform never fires and the page
+ * is never scraped. The platform batteries below differ only in how much
+ * narrative query text they add around this skeleton. */
+const SITE_QUERY_HOSTS = [
+  "github.com",
+  "linkedin.com/in",
+  "x.com",
+  "twitter.com",
+  "instagram.com",
+  "t.me",
+  "youtube.com",
+  "gitlab.com",
+  "bsky.app",
+];
+
+/** `site:<host> "<term>"` for every platform in SITE_QUERY_HOSTS. */
+function platformQueries(term: string, extraHosts: string[] = []): string[] {
+  const q = `"${term}"`;
+  return [...SITE_QUERY_HOSTS, ...extraHosts].map((host) => `site:${host} ${q}`);
+}
+
+/** Fixed battery of platform-targeted queries for the audited username. */
 export function buildQueries(username: string): string[] {
-  const q = `"${username}"`;
-  const bare = username;
   return [
-    `site:github.com ${q}`,
-    `site:linkedin.com/in ${q}`,
-    `site:x.com ${q}`,
-    `site:twitter.com ${q}`,
-    `site:instagram.com ${q}`,
-    `site:t.me ${q}`,
-    `site:youtube.com ${q}`,
-    `site:gitlab.com ${q}`,
-    `site:bsky.app ${q}`,
-    `site:news.ycombinator.com ${q}`,
-    `${bare} github OR youtube OR gitlab OR bluesky`,
-    `${bare} infosec OR cybersecurity OR developer`,
-    `${q} portfolio OR resume OR cv OR about`,
+    ...platformQueries(username, ["news.ycombinator.com"]),
+    `${username} github OR youtube OR gitlab OR bluesky`,
+    `${username} infosec OR cybersecurity OR developer`,
+    `"${username}" portfolio OR resume OR cv OR about`,
   ];
 }
 
@@ -161,10 +173,9 @@ export function buildQueries(username: string): string[] {
  * cluster around it. */
 function buildSeedQueries(seed: string, kind: "handle" | "email"): string[] {
   if (kind === "email") return [`"${seed}"`];
-  const q = `"${seed}"`;
   return [
-    `site:github.com ${q}`,
-    `${q} portfolio OR about OR contact OR email`,
+    `site:github.com "${seed}"`,
+    `"${seed}" portfolio OR about OR contact OR email`,
     `${seed} github OR twitter OR instagram OR linkedin OR telegram`,
   ];
 }
@@ -174,18 +185,9 @@ function buildSeedQueries(seed: string, kind: "handle" | "email"): string[] {
  * These are the highest-value search targets: they are the live, active handle
  * and almost certainly have profiles on mainstream platforms. Search broadly. */
 function buildBridgeOwnerQueries(handle: string): string[] {
-  const q = `"${handle}"`;
   return [
-    `site:github.com ${q}`,
-    `site:x.com ${q}`,
-    `site:twitter.com ${q}`,
-    `site:instagram.com ${q}`,
-    `site:linkedin.com/in ${q}`,
-    `site:youtube.com ${q}`,
-    `site:t.me ${q}`,
-    `site:gitlab.com ${q}`,
-    `site:bsky.app ${q}`,
-    `${q} portfolio OR about OR contact OR email`,
+    ...platformQueries(handle),
+    `"${handle}" portfolio OR about OR contact OR email`,
     `${handle} github OR twitter OR instagram OR youtube OR linkedin OR telegram OR tiktok`,
   ];
 }
@@ -451,32 +453,9 @@ const FREEMAIL_DOMAINS = new Set([
   "mail.com", "qq.com", "163.com", "naver.com", "fastmail.com",
 ]);
 
-/**
- * Words that must never snowball into SEARCH SEEDS. Extracted "handles" like
- * `github` (the org), `download`, `trending_repos` are platform plumbing, not
- * people — and they are POISONOUS twice over: the search battery wastes
- * queries on them, and a seed named "github" then substring-matches the word
- * GitHub on every scraped page, manufacturing fake bridge edges wholesale.
- * Also excluded as mention targets in bridge detection.
- */
-const RESERVED_SEED_WORDS = new Set([
-  "github", "gitlab", "git", "twitter", "x", "instagram", "linkedin", "reddit",
-  "telegram", "youtube", "discord", "twitch", "medium", "substack", "tiktok",
-  "facebook", "threads", "mastodon", "bluesky", "bsky", "snapchat", "pinterest",
-  "download", "downloads", "trending", "trending_repos", "explore", "search",
-  "login", "signup", "signin", "home", "about", "contact", "blog", "docs",
-  "developer", "status", "events", "universe", "help", "support", "settings",
-  "notifications", "new", "org", "orgs", "com", "www", "app", "api", "mail",
-]);
-
 /** Vendor/system mailbox local parts — never identity seeds (abuse@, dmca@,
  * noreply@ … belong to the SITE we scraped, not to the subject). */
 const VENDOR_EMAIL_LOCALPARTS = /^(abuse|dmca|noreply|no-?reply|donotreply|info|support|help|privacy|legal|partners|contact|sales|admin|administrator|webmaster|security|postmaster|marketing|press|media|team|hello|hi|office|mail|billing|trust|safety|copyright|compliance)$/i;
-
-function isSeededHandleWord(handle: string): boolean {
-  const norm = normalizeHandleKey(handle);
-  return norm.length < 3 || RESERVED_SEED_WORDS.has(norm);
-}
 
 function isVendorEmail(email: string): boolean {
   const local = email.split("@")[0] ?? "";
@@ -1011,9 +990,7 @@ export async function runDeterministicWebSweep(
     candidates,
     identifiers,
     identifierSources,
-    bridgeEvidence: Object.fromEntries(
-      [...bridgeEvidence.entries()].map(([k, v]) => [k, v]),
-    ),
+    bridgeEvidence: Object.fromEntries(bridgeEvidence),
     bridgeOwnerHandles,
     snowballSeeds,
     redditProfile,
