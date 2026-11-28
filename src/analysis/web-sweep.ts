@@ -124,7 +124,7 @@ export interface WebSweepResult {
  *  client; tests inject deterministic fakes so the scoping invariants can be
  *  asserted without network or global module mocking. */
 export interface WebSweepDeps {
-  search?: (query: string, opts: { limit?: number }) => Promise<FirecrawlSearchResult[]>;
+  search?: (query: string, opts: { limit?: number; scrape?: boolean }) => Promise<FirecrawlSearchResult[]>;
   scrape?: (url: string, opts: { onlyMainContent?: boolean; links?: boolean }) => Promise<ScrapeResult>;
   followSite?: typeof followWebsite;
   redditAbout?: (username: string) => Promise<{ text: string; createdUtc?: number; karma?: number } | null>;
