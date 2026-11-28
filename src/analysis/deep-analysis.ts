@@ -727,22 +727,26 @@ export function categorizeItems(items: FilteredItem[]): Map<string, FilteredItem
     (item) => item.is_deleted || item.is_removed,
   );
 
+  // Lowercase each domain's match tables ONCE instead of per item: the old
+  // shape called toLowerCase() on 101 + 141 + 58 keywords for every item.
+  const lowered = DOMAINS.map((domain) => ({
+    id: domain.id,
+    subreddits: domain.subreddits.map((s) => s.toLowerCase()),
+    keywords: domain.keywords.map((k) => k.toLowerCase()),
+  }));
+
   for (const item of items) {
     const text = ((item.body ?? "") + " " + (item.title ?? "")).toLowerCase();
     const sub = item.subreddit.toLowerCase();
 
-    for (const domain of DOMAINS) {
+    for (const domain of lowered) {
       const bucket = buckets.get(domain.id)!;
 
       // Check subreddit match
-      const subMatch = domain.subreddits.some(
-        (s) => sub === s.toLowerCase() || sub.includes(s.toLowerCase()),
-      );
+      const subMatch = domain.subreddits.some((s) => sub === s || sub.includes(s));
 
       // Check keyword match
-      const kwMatch = domain.keywords.some((kw) =>
-        text.includes(kw.toLowerCase()),
-      );
+      const kwMatch = domain.keywords.some((kw) => text.includes(kw));
 
       if (subMatch || kwMatch) {
         bucket.push(item);

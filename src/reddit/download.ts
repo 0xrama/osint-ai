@@ -28,7 +28,6 @@ const createWriteStream = fsCallback.createWriteStream;
 interface EntityInfo {
 	type: "author" | "subreddit";
 	name: string;
-	label: string;
 }
 
 export interface DownloadUserOptions {
@@ -55,7 +54,6 @@ interface DownloadProgress {
 type DownloadSource = "arctic-shift" | "pullpush";
 
 interface DownloadStreamResult {
-	source: DownloadSource;
 	itemsDownloaded: number;
 	totalSize: number;
 	failed: boolean;
@@ -101,7 +99,7 @@ async function resolveEntityInfo(
 	name: string,
 	type: "author" | "subreddit",
 ): Promise<{ entity: EntityInfo; earliestMs: number }> {
-	const entity: EntityInfo = { type, name, label: type === "author" ? `u/${name}` : `r/${name}` };
+	const entity: EntityInfo = { type, name };
 
 	const minUrl = `${ARCTIC}/api/utils/min?${type}=${encodeURIComponent(name)}&meta-app=download-tool`;
 	const minData = await fetchJSON(minUrl);
@@ -153,7 +151,7 @@ async function resolveEntityInfoWithFallback(
 	} catch (err: any) {
 		onProgress?.(`[download] Arctic Shift user lookup failed: ${err?.message ?? err}`);
 		onProgress?.(`[download] Trying PullPush lookup for earliest activity...`);
-		const entity: EntityInfo = { type, name, label: type === "author" ? `u/${name}` : `r/${name}` };
+		const entity: EntityInfo = { type, name };
 		const earliestMs = await resolvePullPushEarliest(name, type);
 		return { entity, earliestMs };
 	}
@@ -231,7 +229,6 @@ async function downloadStream(
 		}
 	}
 
-	let page = 0;
 	let consecutiveErrors = 0;
 	let failed = false;
 	const maxConsecutiveErrors = 3;
@@ -300,7 +297,6 @@ async function downloadStream(
 		}
 		currentTimestamp = nextTs;
 
-		page++;
 		if (items.length >= 50) await sleep(200 + Math.random() * 300);
 	}
 
@@ -318,7 +314,7 @@ async function downloadStream(
 		isDone: true,
 	});
 
-	return { source: "arctic-shift", itemsDownloaded: totalItems, totalSize: totalBytes, failed };
+	return { itemsDownloaded: totalItems, totalSize: totalBytes, failed };
 }
 
 async function downloadPullPushStream(
@@ -499,7 +495,7 @@ async function downloadPullPushStream(
 		isDone: true,
 	});
 
-	return { source: "pullpush", itemsDownloaded: totalItems, totalSize: totalBytes, failed };
+	return { itemsDownloaded: totalItems, totalSize: totalBytes, failed };
 }
 
 // ── Programmatic API ──────────────────────────────────────────────────────
@@ -529,7 +525,7 @@ export async function downloadUser(
 		if (!options.after) throw err;
 		onProgress?.(`[download] Archive lookup failed, but --after was provided; continuing from requested date.`);
 		resolved = {
-			entity: { type: "author", name: cleanName, label: `u/${cleanName}` },
+			entity: { type: "author", name: cleanName },
 			earliestMs: toTimestamp(options.after),
 		};
 	}

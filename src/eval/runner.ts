@@ -13,12 +13,13 @@
  */
 
 import type { EvalFixture, EvalMetrics, AggregateMetrics } from "./schema.ts";
-import { buildSweepDeps, scoreIdentifiers, scoreBridges, scoreHandleAttribution, scoreAttribution, scoreContradictions, computePRF1, aggregateMetrics } from "./schema.ts";
+import { buildSweepDeps, scoreIdentifiers, scoreBridges, scoreHandleAttribution, scoreAttribution, scoreContradictions, scoreRisk, computePRF1, aggregateMetrics } from "./schema.ts";
 import { runDeterministicWebSweep } from "../analysis/web-sweep.ts";
 import { runGitHubPass, buildGitHubDepsFromFixture, gitHubIdentifiers } from "../analysis/github-pass.ts";
 import { extractDirectIdentifiers, type DirectIdentifiers } from "../analysis/extract.ts";
-import { buildCorpusManifest, validateStructuredFindings } from "../analysis/findings.ts";
+import { buildCorpusManifest, validateStructuredFindings, type Finding } from "../analysis/findings.ts";
 import { computeCorroboration } from "../analysis/corroboration.ts";
+import { mergeIdentifierSets } from "../analysis/evidence.ts";
 import type { WebSweepResult } from "../analysis/web-sweep.ts";
 import type { GitHubPassResult } from "../analysis/github-pass.ts";
 
@@ -78,18 +79,13 @@ async function runFixture(fixture: EvalFixture): Promise<{ metrics: EvalMetrics 
       ? gitHubIdentifiers(gitHub)
       : { emails: [], socialHandles: [] };
 
-    // 6. Corroboration (deterministic, no LLM)
-    const corroboration = computeCorroboration({
-      username: inputs.username,
-      directIdentifiers: corpusIds,
-      webSweep: sweep,
-      gitHub: gitHub ?? undefined,
-    });
-
-    // 7. Build StructuredFindings from fixture-supplied findings (LLM mock)
-    //    so the eval path can exercise contradiction detection without an LLM.
+    // 6. Build StructuredFindings from fixture-supplied findings (LLM mock)
+    //    so the eval path can exercise contradiction/risk scoring without an
+    //    LLM. Done BEFORE corroboration so it is computed exactly once — the
+    //    runner used to call computeCorroboration twice per fixture and discard
+    //    the first result whenever findings existed.
     const fixtureFindings = inputs.findings ?? [];
-    const sfFindings = fixtureFindings.map((f: any) => ({
+    const sfFindings: Finding[] = fixtureFindings.map((f: any) => ({
       category: f.category,
       claim: f.claim,
       confidence: f.confidence ?? "medium",
@@ -101,25 +97,21 @@ async function runFixture(fixture: EvalFixture): Promise<{ metrics: EvalMetrics 
     const corpusManifest = inputs.redditHistory && inputs.redditHistory.length > 0
       ? buildCorpusManifest(inputs.redditHistory)
       : undefined;
-    const structured = validateStructuredFindings(
-      {
-        overallRisk: "medium",
-        summary: `Eval: ${id}`,
-        findings: sfFindings,
-      },
-      corpusManifest,
-    );
+    const structured = sfFindings.length > 0
+      ? validateStructuredFindings(
+          { overallRisk: "medium", summary: `Eval: ${id}`, findings: sfFindings },
+          corpusManifest,
+        )
+      : undefined;
 
-    // Re-run corroboration with the mock findings if the fixture provides them.
-    const finalCorroboration = sfFindings.length > 0
-      ? computeCorroboration({
-          username: inputs.username,
-          structured,
-          directIdentifiers: corpusIds,
-          webSweep: sweep,
-          gitHub: gitHub ?? undefined,
-        })
-      : corroboration;
+    // 7. Corroboration (deterministic, no LLM)
+    const finalCorroboration = computeCorroboration({
+      username: inputs.username,
+      structured,
+      directIdentifiers: corpusIds,
+      webSweep: sweep,
+      gitHub: gitHub ?? undefined,
+    });
 
     // 8. Score against ground truth
     const allId = mergeIdentifierSets([corpusIds, webIds, githubIds]);
@@ -138,13 +130,14 @@ async function runFixture(fixture: EvalFixture): Promise<{ metrics: EvalMetrics 
 
     // Citation validity: if the fixture has findings with evidence and a
     // corpus, the validation pass already dropped unsupported entries.
-    const ev = structured.evidenceValidation;
+    const ev = structured?.evidenceValidation;
     const citationValidityRate = ev && ev.checked > 0
       ? ev.supported / ev.checked
       : 1.0;
 
     const attribution = scoreAttribution(finalCorroboration, groundTruth);
     const contradiction = scoreContradictions(finalCorroboration.contradictions, groundTruth);
+    const risk = scoreRisk(finalCorroboration.overallRisk, groundTruth);
 
     const metrics: EvalMetrics = {
       fixtureId: id,
@@ -159,6 +152,7 @@ async function runFixture(fixture: EvalFixture): Promise<{ metrics: EvalMetrics 
       attributionTop1Correct: attribution.top1Correct,
       attributionTopKCorrect: attribution.topKCorrect,
       contradictionCorrect: contradiction.correct,
+      riskMatch: risk.match,
       truePositives: idScore.tp,
       falsePositives: idScore.fp,
       falseNegatives: idScore.fn,
@@ -168,22 +162,6 @@ async function runFixture(fixture: EvalFixture): Promise<{ metrics: EvalMetrics 
   } catch (err: any) {
     return { metrics: null, error: `${id}: ${err?.message ?? String(err)}` };
   }
-}
-
-function mergeIdentifierSets(sets: DirectIdentifiers[]): DirectIdentifiers {
-  const emails = new Set<string>();
-  const handleKeys = new Set<string>();
-  const handles: DirectIdentifiers["socialHandles"] = [];
-  for (const di of sets) {
-    for (const e of di.emails) emails.add(e);
-    for (const h of di.socialHandles) {
-      const k = `${h.platform}:${h.handle.toLowerCase()}`;
-      if (handleKeys.has(k)) continue;
-      handleKeys.add(k);
-      handles.push(h);
-    }
-  }
-  return { emails: [...emails], socialHandles: handles };
 }
 
 /** Run all fixtures and produce an aggregated report. */
@@ -207,9 +185,8 @@ export async function runEvalSuite(
     if (error) errors.push({ fixtureId: fixture.id, error });
   }
 
-  const ag = aggregateMetrics(metrics);
+  const ag = aggregateMetrics(metrics, errors);
   ag.categoryCoverage = catCoverage;
-  ag.failures = errors;
   return ag;
 }
 
@@ -234,15 +211,17 @@ export function formatEvalReport(ag: AggregateMetrics): string {
   lines.push(`| Mean bridge F1 | ${(ag.meanBridgeF1 * 100).toFixed(1)}% |`);
   lines.push(`| Mean candidate-link precision | ${(ag.meanCandidateLinkPrecision * 100).toFixed(1)}% |`);
   lines.push(`| Attribution top-1 rate | ${(ag.attributionTop1Rate * 100).toFixed(1)}% |`);
+  lines.push(`| Attribution top-K rate | ${(ag.attributionTopKRate * 100).toFixed(1)}% |`);
   lines.push(`| Contradiction accuracy | ${(ag.contradictionAccuracy * 100).toFixed(1)}% |`);
+  lines.push(`| Risk-ladder accuracy | ${(ag.riskAccuracy * 100).toFixed(1)}% |`);
   lines.push("");
   lines.push("## Per-fixture details");
   lines.push("");
-  lines.push(`| Fixture | ID F1 | Bridge F1 | Link Prec | Top-1 | Contra |`);
-  lines.push(`|---------|-------|-----------|-----------|-------|--------|`);
+  lines.push(`| Fixture | ID F1 | Bridge F1 | Link Prec | Top-1 | Contra | Risk |`);
+  lines.push(`|---------|-------|-----------|-----------|-------|--------|------|`);
   for (const m of ag.perFixture) {
     lines.push(
-      `| ${m.fixtureId} | ${(m.identifierF1 * 100).toFixed(0)}% | ${(m.bridgePrecision + m.bridgeRecall > 0 ? ((2 * m.bridgePrecision * m.bridgeRecall) / (m.bridgePrecision + m.bridgeRecall) * 100).toFixed(0) : 0)}% | ${(m.candidateLinkPrecision * 100).toFixed(0)}% | ${m.attributionTop1Correct ? "✓" : "✗"} | ${m.contradictionCorrect ? "✓" : "✗"} |`,
+      `| ${m.fixtureId} | ${(m.identifierF1 * 100).toFixed(0)}% | ${(m.bridgePrecision + m.bridgeRecall > 0 ? ((2 * m.bridgePrecision * m.bridgeRecall) / (m.bridgePrecision + m.bridgeRecall) * 100).toFixed(0) : 0)}% | ${(m.candidateLinkPrecision * 100).toFixed(0)}% | ${m.attributionTop1Correct ? "✓" : "✗"} | ${m.contradictionCorrect ? "✓" : "✗"} | ${m.riskMatch === null ? "–" : m.riskMatch ? "✓" : "✗"} |`,
     );
   }
 

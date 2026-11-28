@@ -374,6 +374,12 @@ const BIG_PLATFORM_RE =
 const NOISE_HOST_RE =
   /(flipkart|amazon|indiamart|firstsupply|facebook|reddit|steamladder|mudrex|modrinth|coinmarketcap|coingecko|google|bing|duckduckgo|wikipedia|whatsapp|web\.archive)/;
 
+/** Band edges for bridge confidence. The report labels (confidenceLabel) and
+ *  the corroboration layer's tier bonus both read these, so the two can never
+ *  disagree about what "high" bridge confidence means. */
+export const BRIDGE_CONF_RENAME = 0.9;
+export const BRIDGE_CONF_CLEAR = 0.6;
+
 /**
  * Deterministic per-entry bridge strength (0..1). Not all bridges weigh the
  * same: an anchor-rename on the subject's own page says far more than a
@@ -1341,9 +1347,9 @@ export function renderWebSweepBlock(result: WebSweepResult): string {
 }
 
 /** Confidence band for display: HIGH ≥ 0.9, MEDIUM ≥ 0.6, LOW < 0.6. */
-function confidenceLabel(confidence: number): "HIGH" | "MEDIUM" | "LOW" {
-  if (confidence >= 0.9) return "HIGH";
-  if (confidence >= 0.6) return "MEDIUM";
+export function confidenceLabel(confidence: number): "HIGH" | "MEDIUM" | "LOW" {
+  if (confidence >= BRIDGE_CONF_RENAME) return "HIGH";
+  if (confidence >= BRIDGE_CONF_CLEAR) return "MEDIUM";
   return "LOW";
 }
 

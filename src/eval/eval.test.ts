@@ -139,6 +139,21 @@ describe("eval suite: full regression sweep", () => {
     expect(ag.contradictionAccuracy).toBeGreaterThanOrEqual(0.8);
   });
 
+  test("risk-ladder accuracy is measured and does not regress below its floor", async () => {
+    // The fixtures' `expectedRisk` was populated but never read until the
+    // riskMatch gate was wired, so it is a first measurement, not a
+    // well-fitted target: several fixtures expect a rung the deterministic
+    // ladder reaches only with web/GitHub evidence the offline run omits.
+    // Gating at 1.0 would just pin today's disagreement; a floor catches
+    // regressions and ROADMAP tracks the calibration work.
+    const ag = await runEvalSuite(FIXTURES);
+    expect(ag.riskAccuracy).toBeGreaterThanOrEqual(0.5);
+    // Every fixture that declares expectedRisk must be scored (not skipped).
+    const declared = FIXTURES.filter((f) => f.groundTruth?.expectedRisk).length;
+    expect(declared).toBeGreaterThanOrEqual(5);
+    expect(ag.perFixture.filter((m) => m.riskMatch !== null).length).toBe(declared);
+  });
+
   test("report renders without error", () => {
     const dummy = {
       fixtureCount: 11,
@@ -148,7 +163,9 @@ describe("eval suite: full regression sweep", () => {
       meanBridgeF1: 0.75,
       meanCandidateLinkPrecision: 0.9,
       attributionTop1Rate: 0.8,
+      attributionTopKRate: 0.9,
       contradictionAccuracy: 0.9,
+      riskAccuracy: 1,
       perFixture: [],
       failures: [],
     };

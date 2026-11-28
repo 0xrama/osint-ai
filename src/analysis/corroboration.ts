@@ -40,6 +40,7 @@ import { rankHandles, type WebSweepResult } from "./web-sweep.ts";
 import { buildIdentityGraph, hasUnlinkedUsernameMatch, type IdentityGraph } from "./identity-graph.ts";
 import type { GitHubPassResult, GitHubIdentity } from "./github-pass.ts";
 import { isReclaimedHandle, type TwitterPassResult } from "./twitter-pass.ts";
+import { BRIDGE_CONF_CLEAR } from "./web-sweep.ts";
 import type { StructuredFindings, Finding, FindingCategory } from "./findings.ts";
 import { buildVerdict, emptyVerdict, isStrongIdentitySignal, type AuditVerdict, type Contradiction } from "./evidence.ts";
 import { isContentlessEmail } from "./text-heuristics.ts";
@@ -285,7 +286,8 @@ const strongIdentityType = (t: SignalType): boolean => isStrongIdentitySignal(t)
  * 1.0 > own link-aggregator 0.9 > own platform profile 0.8 > third-party
  * 0.5, +0.2 reciprocal, capped at 1.0) — the project's single strongest
  * attribution lead. Give it a small bonus only when it clears the sweep's
- * low-confidence band. A tier bonus is a heuristic, not another observation;
+ * low-confidence band (BRIDGE_CONF_CLEAR, the same edge the report's
+ * MEDIUM label uses). A tier bonus is a heuristic, not another observation;
  * a single page should not turn into high-confidence attribution.
  */
 function bridgeTierBonus(
@@ -296,7 +298,7 @@ function bridgeTierBonus(
   // Unenriched evidence (no confidence attached) is graded as an own-profile
   // mention — the typical shape.
   const conf = bridgeConfidence ?? 0.8;
-  return conf >= 0.6 ? 1 : 0;
+  return conf >= BRIDGE_CONF_CLEAR ? 1 : 0;
 }
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -436,15 +438,25 @@ function mentionSnippet(text: string, handle: string): string {
   return text.slice(start, end).replace(/\s+/g, " ").trim();
 }
 
-function finalizeCluster(acc: ClusterAccumulator): CorroborationCluster {
-  const breakdown: SourceBreakdown = {
+/** Capped per-domain source counts for an accumulator. */
+function sourceBreakdownOf(acc: ClusterAccumulator): SourceBreakdown {
+  return {
     reddit_evidence: Math.min(acc.reddit.size, REDDIT_CAP),
     web: Math.min(acc.web.size, WEB_CAP),
     github: Math.min(acc.github.size, GITHUB_CAP),
     direct: Math.min(acc.direct.size, DIRECT_CAP),
     twitter: Math.min(acc.twitter.size, TWITTER_CAP),
   };
-  const extra = 0;
+}
+
+/**
+ * Freeze an accumulator into a cluster. `extra` carries the context-dependent
+ * signal/tier bonus so calibration happens ONCE here — the caller used to
+ * calibrate with 0 and then recompute and overwrite confidence /
+ * independentSources / domainCount with the bonus applied.
+ */
+function finalizeCluster(acc: ClusterAccumulator, extra = 0): CorroborationCluster {
+  const breakdown = sourceBreakdownOf(acc);
   const { confidence, independentSources, domainCount } = calibrateConfidence(breakdown, extra);
   const cluster: CorroborationCluster = {
     key: acc.key,
@@ -1076,29 +1088,25 @@ function computeInner(
   /* ── Finalize + calibrate clusters ── */
   const finalClusters: CorroborationCluster[] = [];
   for (const acc of clusters.values()) {
-    const fc = finalizeCluster(acc);
-    // Apply signal-type / tier bonuses that depend on context (not in the pure
-    // calibrateConfidence function).
+    // Context-dependent bonuses that the pure calibrateConfidence cannot see.
+    // Computed BEFORE finalizing so the cluster is calibrated exactly once.
+    const breakdown = sourceBreakdownOf(acc);
+    // Free-mail flag: absent evidence means "assume freemail", i.e. no
+    // custom-domain bonus — never award a bonus on a guess.
+    const freemail = acc.signalType === "email"
+      ? webSweep?.identifierSources?.freemail?.[acc.value] ?? true
+      : undefined;
     let extra = 0;
-    if (fc.signalType === "email" && !isEmptyBreakdown(fc.sourceBreakdown)) {
-      const email = acc.value;
-      const freemail = webSweep?.identifierSources?.freemail?.[email] ?? true;
-      if (!freemail) extra += 1; // custom-domain email: stronger anchor
+    if (acc.signalType === "email" && freemail === false && !isEmptyBreakdown(breakdown)) {
+      extra += 1; // custom-domain email: stronger anchor
     }
-    if (fc.signalType === "handle" && acc.tier) {
+    if (acc.signalType === "handle" && acc.tier) {
       // Weighted by the sweep's own bridge confidence — see bridgeTierBonus.
       extra += bridgeTierBonus(acc.tier, acc.bridgeConfidence);
     }
-    if (extra !== 0) {
-      const recalced = calibrateConfidence(fc.sourceBreakdown, extra);
-      fc.confidence = recalced.confidence;
-      fc.independentSources = recalced.independentSources;
-      fc.domainCount = recalced.domainCount;
-    }
+    const fc = finalizeCluster(acc, extra);
     // Email free-mail flag for renderer + tests.
-    if (fc.signalType === "email") {
-      fc.freemail = webSweep?.identifierSources?.freemail?.[fc.value] ?? true;
-    }
+    if (freemail !== undefined) fc.freemail = freemail;
     finalClusters.push(fc);
   }
 

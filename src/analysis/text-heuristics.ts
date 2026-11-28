@@ -34,7 +34,7 @@ import { normalizeHandleKey } from "./extract.ts";
  * the word GitHub on every scraped page, manufacturing fake bridge edges
  * wholesale. Weakening this list requires a regression case.
  */
-export const RESERVED_SEED_WORDS = new Set([
+const RESERVED_SEED_WORD_LIST = [
   "github", "gitlab", "git", "twitter", "x", "instagram", "linkedin", "reddit",
   "telegram", "youtube", "discord", "twitch", "medium", "substack", "tiktok",
   "facebook", "threads", "mastodon", "bluesky", "bsky", "snapchat", "pinterest",
@@ -42,7 +42,15 @@ export const RESERVED_SEED_WORDS = new Set([
   "login", "signup", "signin", "home", "about", "contact", "blog", "docs",
   "developer", "status", "events", "universe", "help", "support", "settings",
   "notifications", "new", "org", "orgs", "com", "www", "app", "api", "mail",
-]);
+];
+
+/**
+ * Membership is tested against NORMALIZED keys (separators stripped), so the set
+ * has to be normalized too. It was not, and every entry containing `_` or `.`
+ * was therefore unreachable — "trending_repos" could never match, because the
+ * probe arrives as "trendingrepos".
+ */
+export const RESERVED_SEED_WORDS = new Set(RESERVED_SEED_WORD_LIST.map((w) => normalizeHandleKey(w)));
 
 /** True when a handle is platform plumbing rather than a person's alias. */
 export function isSeededHandleWord(handle: string): boolean {

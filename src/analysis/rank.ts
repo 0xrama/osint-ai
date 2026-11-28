@@ -87,26 +87,23 @@ export interface KeywordWeight {
 }
 
 /**
- * Weight each keyword by rarity inside its own domain list: rare, high-intent
- * phrases score high; generic words present in huge numbers score low. This is
- * a fixed per-domain table computed once (the list itself is the corpus —
- * "my real name" appears once while "work" is one of dozens of common terms).
+ * Turn a domain's hand-written keyword list into (keyword, weight) pairs.
+ *
+ * This used to compute an IDF term over the list itself, which was a no-op
+ * dressed up as corpus statistics: the lists are hand-authored and every entry
+ * occurs exactly once, so `log(total / count)` was `log(1)` for every keyword
+ * and contributed nothing but the illusion of tuning. What actually
+ * differentiates keywords is length: multi-word phrases are inherently more
+ * specific than single generic words, so "my real name" must outrank "work".
  */
 export function buildKeywordWeights(keywords: string[]): KeywordWeight[] {
-  const seen = new Map<string, number>();
+  const seen = new Set<string>();
+  const out: KeywordWeight[] = [];
   for (const raw of keywords) {
     const kw = raw.toLowerCase().trim();
-    if (!kw) continue;
-    seen.set(kw, (seen.get(kw) ?? 0) + 1);
-  }
-  const total = Math.max(1, seen.size);
-  const out: KeywordWeight[] = [];
-  for (const [kw, count] of seen) {
-    const idf = Math.max(0, Math.log(total / count)); // 0 for uniques in a big list
-    // Multi-word phrases are inherently more specific — floor them higher than
-    // single generic words so "my real name" >> "work".
-    const phraseBonus = kw.includes(" ") ? 6 : 0;
-    out.push({ kw, weight: 4 + idf + phraseBonus });
+    if (!kw || seen.has(kw)) continue;
+    seen.add(kw);
+    out.push({ kw, weight: 4 + (kw.includes(" ") ? 6 : 0) });
   }
   // Longest/most specific first so the substring scan hits specific phrases
   // before their single-word components.

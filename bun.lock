@@ -6,7 +6,6 @@
       "name": "osint-ai",
       "dependencies": {
         "openai": "^6.42.0",
-        "zod": "^4.4.3",
       },
       "devDependencies": {
         "@types/bun": "latest",

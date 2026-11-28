@@ -75,6 +75,31 @@ export function emptyIdentifierCollections(): IdentifierCollections {
 }
 
 /**
+ * Merge any number of identifier sets into one deduped set (emails by value,
+ * handles by platform + lowercased handle).
+ *
+ * The ONE merge implementation: the display projection below and the offline
+ * eval runner both call it. Used for DISPLAY and SCORING only — never as an
+ * input to corroboration, which must keep counting each observation under the
+ * single domain that produced it.
+ */
+export function mergeIdentifierSets(sets: DirectIdentifiers[]): DirectIdentifiers {
+	const emails = new Set<string>();
+	const handleKeys = new Set<string>();
+	const handles: DirectIdentifiers["socialHandles"] = [];
+	for (const di of sets) {
+		for (const e of di.emails) emails.add(e);
+		for (const h of di.socialHandles) {
+			const k = `${h.platform}:${h.handle.toLowerCase()}`;
+			if (handleKeys.has(k)) continue;
+			handleKeys.add(k);
+			handles.push(h);
+		}
+	}
+	return { emails: [...emails], socialHandles: handles };
+}
+
+/**
  * Merge the four collections into a single deduped display set. Used ONLY for
  * report rendering / display projections — never as an input to corroboration.
  * `modelMentioned` is excluded by default so displayed "direct identifiers"
@@ -85,24 +110,9 @@ export function mergeIdentifiersForDisplay(
 	collections: IdentifierCollections,
 	includeModel = false,
 ): DirectIdentifiers {
-	const emails = new Set<string>();
-	const handleKeys = new Set<string>();
-	const handles: DirectIdentifiers["socialHandles"] = [];
-	const addDi = (di: DirectIdentifiers) => {
-		for (const e of di.emails) emails.add(e);
-		for (const h of di.socialHandles) {
-			const k = `${h.platform}:${h.handle.toLowerCase()}`;
-			if (handleKeys.has(k)) continue;
-			handleKeys.add(k);
-			handles.push(h);
-		}
-	};
-	addDi(collections.corpus);
-	addDi(collections.web);
-	addDi(collections.github);
-	addDi(collections.twitter);
-	if (includeModel) addDi(collections.modelMentioned);
-	return { emails: [...emails], socialHandles: handles };
+	const sets = [collections.corpus, collections.web, collections.github, collections.twitter];
+	if (includeModel) sets.push(collections.modelMentioned);
+	return mergeIdentifierSets(sets);
 }
 
 /* ────────────────────────────────────────────────────────────────────────

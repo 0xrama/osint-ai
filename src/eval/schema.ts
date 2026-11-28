@@ -38,21 +38,6 @@ export type FixtureCategory =
   | "deleted-content"
   | "nested-location";
 
-export const ALL_CATEGORIES: FixtureCategory[] = [
-  "bridge",
-  "unrelated-handle",
-  "common-username",
-  "collaborator-commit",
-  "vendor-email",
-  "distractor",
-  "renamed-handle",
-  "conflicting-signal",
-  "no-identity",
-  "partial-archive",
-  "deleted-content",
-  "nested-location",
-];
-
 /* ────────────────────────────────────────────────────────────────────────
  * Fixture input shape
  * ──────────────────────────────────────────────────────────────────────── */
@@ -242,6 +227,12 @@ export interface EvalMetrics {
   /** Contradiction detection accuracy. */
   contradictionCorrect: boolean;
 
+  /** Does the calibrated risk ladder land on the fixture's expected risk?
+   *  `null` when the fixture declares no `expectedRisk`. This is the gate that
+   *  makes the ladder retunable: without it, the only thing pinning the
+   *  confidence bands is change-detector assertions on the constants. */
+  riskMatch: boolean | null;
+
   /** Detailed lists for inspection. */
   truePositives: string[];
   falsePositives: string[];
@@ -258,7 +249,10 @@ export interface AggregateMetrics {
   meanBridgeF1: number;
   meanCandidateLinkPrecision: number;
   attributionTop1Rate: number;
+  attributionTopKRate: number;
   contradictionAccuracy: number;
+  /** Fraction of fixtures (that declare one) whose risk level matched. */
+  riskAccuracy: number;
 
   perFixture: EvalMetrics[];
   failures: Array<{ fixtureId: string; error: string }>;
@@ -430,10 +424,33 @@ export function scoreContradictions(
   return { correct: hasContradiction === shouldHave };
 }
 
+/**
+ * Score the calibrated risk ladder against a fixture's `expectedRisk`.
+ *
+ * Exact match, plus an explicit "one step away" allowance: risk is a three-rung
+ * ladder and a single boundary disagreement is a calibration question, not a
+ * failure of the fixture's premise.
+ */
+export function scoreRisk(
+  overallRisk: VerdictLevel,
+  groundTruth: FixtureGroundTruth,
+): { match: boolean | null; offByOne: boolean } {
+  const expected = groundTruth.expectedRisk;
+  if (!expected) return { match: null, offByOne: false };
+  if (expected === overallRisk) return { match: true, offByOne: false };
+  const rung = (r: VerdictLevel) => (r === "low" ? 0 : r === "medium" ? 1 : 2);
+  return { match: false, offByOne: Math.abs(rung(expected) - rung(overallRisk)) === 1 };
+}
+
 /** Aggregate per-fixture metrics into an AggregateMetrics report. */
-export function aggregateMetrics(perFixture: EvalMetrics[]): AggregateMetrics {
-  const failures = perFixture.filter((m) => m.identifierF1 < 0);
-  const valid = perFixture.filter((m) => m.identifierF1 >= 0);
+export function aggregateMetrics(
+  perFixture: EvalMetrics[],
+  failures: Array<{ fixtureId: string; error: string }> = [],
+): AggregateMetrics {
+  // Every metric is a computed number, so there is no "invalid" row to filter:
+  // fixtures that threw never produce an EvalMetrics at all and arrive in
+  // `failures` instead. The runner owns that list.
+  const valid = perFixture;
 
   return {
     fixtureCount: perFixture.length,
@@ -447,9 +464,14 @@ export function aggregateMetrics(perFixture: EvalMetrics[]): AggregateMetrics {
     })),
     meanCandidateLinkPrecision: mean(valid.map((m) => m.candidateLinkPrecision)),
     attributionTop1Rate: valid.filter((m) => m.attributionTop1Correct).length / Math.max(1, valid.length),
+    attributionTopKRate: valid.filter((m) => m.attributionTopKCorrect).length / Math.max(1, valid.length),
     contradictionAccuracy: valid.filter((m) => m.contradictionCorrect).length / Math.max(1, valid.length),
+    riskAccuracy: (() => {
+      const scored = valid.filter((m) => m.riskMatch !== null);
+      return scored.length === 0 ? 1 : scored.filter((m) => m.riskMatch).length / scored.length;
+    })(),
     perFixture,
-    failures: failures.map((m) => ({ fixtureId: m.fixtureId, error: "computation failed" })),
+    failures,
   };
 }
 

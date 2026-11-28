@@ -76,7 +76,7 @@ function renderCorroborationBlock(corroboration?: CorroborationResult): string {
   if (corroboration.contradictions.length > 0) {
     lines.push("");
     lines.push("contradictions:");
-    for (const c of corroboration.contradictions) lines.push(`- ${JSON.stringify(c).slice(0, 200)}`);
+    for (const c of corroboration.contradictions) lines.push(`- ${c.slice(0, 200)}`);
   }
   return lines.join("\n");
 }
