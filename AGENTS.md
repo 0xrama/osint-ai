@@ -23,7 +23,7 @@ what to build next: read **ROADMAP.md**.
 - Direct de-anonymization posture. Consent/waiver concepts were removed
   deliberately (`AuthorizedSubject`, `consentWaiver`, `--consent-waiver`,
   `formatAuthorizationContext`, hedged "authorized/consenting" prompt
-  language) — keep them out. `--subject-name "Name"` passes a *candidate
+  language) — keep them out. The panel's subject-name field passes a *candidate
   hypothesis* the agent tests (confirm/refute) while de-anonymizing
   independently; it is not a consent gate.
 - No moralizing: no danger banners, no preachy gates, no hedged framing in
@@ -129,9 +129,12 @@ Five interchangeable backends, resolved at runtime in
 |---------|------|--------------|
 | `openai` | `OPENAI_API_KEY`/`OPENAI_BASE_URL` set (OpenAI, DeepSeek, Gemini, Ollama, Groq…) | Native function-calling |
 | `claude-code` | **default fallback**; shells out to `claude -p` on the user's subscription | Text-ReAct fences; web via Firecrawl MCP natively |
-| `codex-cli` | `LLM_PROVIDER=codex-cli` / `--provider codex-cli`; `codex exec` | Text-ReAct fences; app-owned Firecrawl web tools |
-| `pi` | `LLM_PROVIDER=pi` / `--provider pi`; `pi -p` | Text-ReAct fences; app-owned Firecrawl web tools |
-| `antigravity` | `LLM_PROVIDER=antigravity` / `--provider antigravity`; `agy -p` | Text-ReAct fences; app-owned Firecrawl web tools |
+| `codex-cli` | `LLM_PROVIDER=codex-cli` or the panel's provider select; `codex exec` | Text-ReAct fences; app-owned Firecrawl web tools |
+| `pi` | `LLM_PROVIDER=pi` or the panel's provider select; `pi -p` | Text-ReAct fences; app-owned Firecrawl web tools |
+| `antigravity` | `LLM_PROVIDER=antigravity` or the panel's provider select; `agy -p` | Text-ReAct fences; app-owned Firecrawl web tools |
+
+There is no CLI entry point: `bun start` (the web panel) is the only one, and
+it selects provider/model/toggles per scan.
 
 Auto-detect: any `OPENAI_*` var set → `openai`, else `claude-code`.
 
@@ -187,6 +190,11 @@ src/
                             email/name edges → person entities (namesakes split)
     github-pass.ts         GitHub REST profile fields + commit-author identities
     twitter-pass.ts        twitter-cli pass: profiles, follow-graph alts (read-only)
+    concurrency.ts         mapPool() + OSINT_IO_CONCURRENCY — the fan-out knob
+                            for every network pass (default 4)
+    text-heuristics.ts     ONE definition each of RESERVED_SEED_WORDS,
+                            isContentlessEmail, looksLikeRealName (the copies had
+                            already drifted — see gotcha 9)
     site-follower.ts       Personal-site link follower (mailto: + anchor labels)
     findings.ts            Structured-findings JSON schema + repair + validation
     corroboration.ts       Cross-signal fusion, calibration, contradictions
@@ -199,19 +207,21 @@ src/
 
 ### Data flow (the ordering is load-bearing)
 
-`runAudit`: **web sweep FIRST** (ground-truth leads) → GitHub pass (seeded
-with the sweep's ranked handles; Firecrawl-independent) → optional Twitter
-pass (`--twitter`, Firecrawl-independent) → alt-lead loop closure (Twitter
+`runAudit`: **web sweep FIRST** (ground-truth leads) → then the four
+sweep-dependent passes **concurrently** (GitHub pass seeded with the sweep's
+ranked handles and Firecrawl-independent; optional Twitter pass behind the
+panel's Twitter toggle, also Firecrawl-independent; existence probes; Wayback
+archive pass over the top-tier handles) → alt-lead loop closure (seq.: Twitter
 alt-account candidates re-probed through the GitHub pass + a single-round
-re-sweep, merged back into the primary results) → existence probes + Wayback
-archive pass over the top-tier handles → pre-synthesis identity-graph build
-(namesake ground truth) → ensure local JSONL via Arctic Shift (live
-tool-driven agent as fallback when nothing downloads) → timezone fit over the
-corpus → heuristic filter → 3 domain sub-agents in parallel (each also
-receives the compact leads digest) → synthesis agent (all deterministic leads
-injected as ground truth; web tools when available) → corpus + model-mentioned
-identifier extraction → structured-findings JSON pass → deterministic age
-estimate over the report's own claims → report → **corroboration LAST**
+re-sweep, merged back into the primary results) → pre-synthesis
+identity-graph build (namesake ground truth) → await the local JSONL download
+(started before the sweep; live tool-driven agent as fallback when nothing
+downloads) → timezone fit over the corpus → heuristic filter → 3 domain
+sub-agents in parallel (each also receives the compact leads digest) →
+synthesis agent (all deterministic leads injected as ground truth; web tools
+when available) → corpus + model-mentioned identifier extraction →
+structured-findings JSON pass → deterministic age estimate over the report's
+own claims → report → **corroboration LAST**
 (fuses every domain, reconciles risk, emits the verdict). The full graph
 (disclosure edges included) is built just before corroboration and rendered
 after it.
@@ -227,7 +237,7 @@ run. Keep that order.
 - Indentation is **mixed by file** — match the file you're editing and leave
   other files' style alone. Current map (a fresh read of the file is ground
   truth): TABS in `evidence.ts`, `filter.ts`, `pipeline.ts`,
-  `web-sweep.test.ts`, `index.tsx`, `prompts.ts`, `types.ts`, `reddit/*`,
+  `web-sweep.test.ts`, `prompts.ts`, `types.ts`, `reddit/*`,
   `web/server.ts`, `runtime/{config,tools,firecrawl,types}.ts`; SPACES
   everywhere else under `src/` (`analysis/*`, `config/`, `eval/`,
   `runtime/agent.ts`, `runtime/providers/*`).
@@ -260,7 +270,13 @@ variable. The non-obvious parts:
   server, installed at user scope in Claude Code. When web tools break, first
   check `claude mcp list` shows `firecrawl ✔ Connected`.
 - The Twitter pass shells out to the operator's `twitter-cli` (burner
-  account); its auth is read by twitter-cli itself, never by osint-ai.
+  account); its auth is read by twitter-cli itself, never by osint-ai. It is
+  opt-in via the panel's **Twitter** toggle (the old `--twitter` CLI flag has
+  no parser — the web panel is the only entry point).
+- `OSINT_IO_CONCURRENCY` (default 4, clamped 1–16) is the fan-out for every
+  pooled network pass. Raise it only as far as the Firecrawl instance (or
+  GitHub quota) tolerates; a self-hosted Firecrawl queueing requests will make
+  a high value slower, not faster.
 - `GITHUB_TOKEN` (optional) raises the GitHub pass rate limit; unauth is
   60 req/h, which ample covers one audit.
 
@@ -321,3 +337,16 @@ consolidation accounts: 20–40 min (the `claude -p` cold-start dominates);
    `response_format: json_object`, so `findings.ts` carries
    `parseWithRepair()` (up to 2 LLM repair attempts) and degrades to empty.
    Preserve that total-function behavior everywhere a provider can wobble.
+9. **Never copy a heuristic into a second module.** The reserved-seed word
+   list, `isContentlessEmail` and `looksLikeRealName` each existed in 2–3
+   copies with "keep in sync" comments, and all three had drifted: the graph's
+   email rule silently dropped short-local-part emails the corroboration layer
+   counted, its name rule had lost the handle-echo guard, and the reserved-set
+   copy was built from raw strings while being probed with NORMALIZED keys
+   (so `trending_repos` could never match). They live in `text-heuristics.ts`
+   now. A shared predicate costs one import; a copy costs a silent divergence.
+10. **Sweep search must stay `scrape:false`.** Firecrawl's `/search` renders
+   and scrapes every result page when `scrapeOptions` is set — five page
+   renders per query. The sweep reads only title/description/url and scrapes
+   its own survivors with `onlyMainContent:false` (bios and sidebars are the
+   point). The LLM's `web_search` tool is the one caller that wants previews.
