@@ -1239,9 +1239,10 @@ export async function runDeepAnalysis(
 
   // Deterministic relevance rank + per-domain cap (see rank.ts). Replaces the
   // old fanout: instead of copying every unmatched item into every bucket, we
-  // score each bucket by signal strength and keep only the top N. Deleted
-  // items are pinned above the cut line. This is what makes large accounts
-  // (~7k items) finish in ~1 chunk per domain instead of dozens.
+  // score each bucket by signal strength and keep only the top N. Deleted items
+  // and the bucket's oldest items (the historical slab) are pinned above the
+  // cut line. This is what makes large accounts (~7k items) finish in ~1 chunk
+  // per domain instead of dozens.
   const cap = maxItemsPerDomain();
   const rankCtxByDomain = new Map(
     DOMAINS.map((d) => [

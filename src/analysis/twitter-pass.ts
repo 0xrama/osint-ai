@@ -150,8 +150,21 @@ export function assertReadOnly(args: string[]): void {
   }
 }
 
+/** X handle shape: 1-15 ASCII word characters. Anything else (a URL, a path,
+ *  a `--flag`, an email) is not a profile destination. */
+const X_HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+
+/** Strip `@`, then REFUSE non-handle shapes.
+ *
+ *  Seeds come from scraped pages and GitHub's `twitter_username`, i.e. from
+ *  whoever controls those pages. The value is used twice — as a twitter-cli
+ *  positional argument and as the profile destination
+ *  (`https://x.com/<handle>`) — so a shape check is the only thing keeping a
+ *  `--flag` or a `https://internal.example` out of the CLI's argument list.
+ *  Returns "" for anything that is not an X handle; callers skip it. */
 function cleanHandle(handle: string): string {
-  return String(handle ?? "").replace(/^@/, "").trim();
+  const h = String(handle ?? "").replace(/^@/, "").trim();
+  return X_HANDLE_RE.test(h) ? h : "";
 }
 
 /** Spawn the CLI with a hard timeout. Non-zero exit codes are RESOLVED (not
@@ -310,7 +323,9 @@ export async function fetchTwitterUser(
   deps: TwitterDeps = {},
 ): Promise<TwitterUserProfile | null> {
   const doExec = deps.exec ?? twitterExec;
-  const args = ["user", cleanHandle(handle), "--json"];
+  const target = cleanHandle(handle);
+  if (!target) return null; // not an X handle → no destination to probe
+  const args = ["user", target, "--json"];
   assertReadOnly(args);
   try {
     const { stdout, code } = await doExec(args);
@@ -331,7 +346,9 @@ export async function fetchTwitterFollowing(
 ): Promise<TwitterUserProfile[]> {
   const doExec = deps.exec ?? twitterExec;
   const capped = Math.max(1, Math.min(max, 200));
-  const args = ["following", cleanHandle(handle), "--max", String(capped), "--json"];
+  const target = cleanHandle(handle);
+  if (!target) return [];
+  const args = ["following", target, "--max", String(capped), "--json"];
   assertReadOnly(args);
   try {
     const { stdout, code } = await doExec(args);
@@ -357,7 +374,9 @@ export async function fetchTwitterUserTweets(
 ): Promise<string[]> {
   const doExec = deps.exec ?? twitterExec;
   const capped = Math.max(1, Math.min(max, 200));
-  const args = ["user-posts", cleanHandle(handle), "--max", String(capped), "--json"];
+  const target = cleanHandle(handle);
+  if (!target) return [];
+  const args = ["user-posts", target, "--max", String(capped), "--json"];
   assertReadOnly(args);
   try {
     const { stdout, code } = await doExec(args);

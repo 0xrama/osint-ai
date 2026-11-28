@@ -254,7 +254,9 @@ run. Keep that order.
 - Long-running functions take `onProgress?` / `onStatus?` callbacks; the CLI
   and web dashboard are thin views over them.
 - Validation gate before finishing any change: `bun run typecheck` exits 0
-  and `bun test` passes (the suite includes the offline eval regression).
+  and `bun run test` passes (unit + the offline eval regression). The test
+  script runs `bun test --isolate`; see gotcha 11 for why a bare `bun test`
+  is not equivalent.
   Adding an eval fixture? Bump the fixture-count assertion in
   `src/eval/eval.test.ts`.
 
@@ -286,7 +288,7 @@ variable. The non-obvious parts:
 bun start                                # start the web panel
 bun run init-env                         # create the environment template
 bun run typecheck                        # gate — must pass
-bun test                                 # gate — unit + eval regression
+bun run test                             # gate — unit + eval regression (`bun test --isolate`)
 ```
 
 Outputs: reports → `reports/report_<user>_<timestamp>.md` and `.json`
@@ -350,3 +352,13 @@ consolidation accounts: 20–40 min (the `claude -p` cold-start dominates);
    renders per query. The sweep reads only title/description/url and scrapes
    its own survivors with `onlyMainContent:false` (bios and sidebars are the
    point). The LLM's `web_search` tool is the one caller that wants previews.
+
+11. **Test files share one process, and `mock.module()` is forever.** Bun runs
+    every test file in the same process, `mock.module()` replaces a module for
+    the whole process, and `mock.restore()` does NOT undo it (verified on Bun
+    1.3.14: the re-imported module still returns the mock). So
+    `pipeline.mock.test.ts`'s canned LLM output could be handed to whichever
+    file runs next — `chat.test.ts` imports `runtime/llm.ts` too. The suite
+    therefore runs with `--isolate` (fresh module registry per file), wired in
+    the `test` script. Run `bun run test`, not a bare `bun test`, when a test
+    result looks impossible.

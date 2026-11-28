@@ -24,6 +24,14 @@
  *
  * Canary handles are the repo convention for tests only (fixtureveil →
  * fixturenew); no production path special-cases them.
+ *
+ * ISOLATION IS MANDATORY. `mock.module()` replaces a module for the whole Bun
+ * test process and `mock.restore()` does NOT undo it (verified on 1.3.14), so
+ * these canned LLM responses would be served to any file that runs after this
+ * one — `chat.test.ts` imports `runtime/llm.ts` too. The suite must run with
+ * `--isolate` (fresh module registry per file); that is wired into the `test`
+ * script, so use `bun run test`. Env, the fetch stub and the temp dir are
+ * snapshotted/restored here as a second line of defence.
  */
 
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
@@ -118,6 +126,15 @@ mock.module("../runtime/agent.ts", () => ({
   },
 }));
 
+/* DNS is the one thing the fetch stub cannot fake: the site follower resolves a
+ * destination BEFORE it connects (fail-closed policy), so real resolution would
+ * refuse the reserved `.example` hostnames this fixture uses — and put the
+ * suite back on the network. Resolving everything to one public address keeps
+ * the run hermetic and makes the personal-site fixture reachable. */
+mock.module("node:dns/promises", () => ({
+  lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+}));
+
 /* ── Fake Firecrawl ──────────────────────────────────────────────────────── */
 
 interface FcRequest {
@@ -183,6 +200,30 @@ const GITHUB_PROFILE = {
 
 const realFetch = globalThis.fetch;
 
+/** Every env var this file mutates. Snapshotted before the first write and put
+ *  back verbatim in afterAll, so a run that fails mid-suite cannot leave the
+ *  process pointing at a dead Firecrawl port or a deleted GITHUB_TOKEN. */
+const TOUCHED_ENV = [
+  "FIRECRAWL_API_URL",
+  "FIRECRAWL_API_KEY",
+  "GITHUB_TOKEN",
+  "OSINT_IO_CONCURRENCY",
+  "TWITTER_CLI_BIN",
+] as const;
+const savedEnv = new Map<string, string | undefined>();
+
+function snapshotEnv(): void {
+  for (const key of TOUCHED_ENV) savedEnv.set(key, process.env[key]);
+}
+
+function restoreEnv(): void {
+  for (const key of TOUCHED_ENV) {
+    const value = savedEnv.get(key);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
+
 /** Hosts the existence prober is designed to touch (mirrors PROBE_SITES in
  *  existence-probe.ts). Anything outside this set plus the key APIs below is an
  *  escape hatch the audit must not take. */
@@ -199,77 +240,82 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-globalThis.fetch = (async (input: any, init?: any) => {
-  const url = typeof input === "string" ? input : String(input?.url ?? input);
-  let host = "";
-  try {
-    host = new URL(url).hostname.toLowerCase();
-  } catch {
-    return json({ error: "bad url" }, 400);
-  }
+function installFetchStub(): void {
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url = typeof input === "string" ? input : String(input?.url ?? input);
+    let host = "";
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      return json({ error: "bad url" }, 400);
+    }
 
-  // Local fake Firecrawl passes straight through.
-  if (host === "localhost" || host === "127.0.0.1") return realFetch(input, init);
+    // Local fake Firecrawl passes straight through.
+    if (host === "localhost" || host === "127.0.0.1") return realFetch(input, init);
 
-  fetchHits.push({ host, url, at: Date.now() });
-  netInFlight++;
-  netPeakInFlight = Math.max(netPeakInFlight, netInFlight);
-  try {
-    await new Promise((r) => setTimeout(r, 8));
+    fetchHits.push({ host, url, at: Date.now() });
+    netInFlight++;
+    netPeakInFlight = Math.max(netPeakInFlight, netInFlight);
+    try {
+      await new Promise((r) => setTimeout(r, 8));
 
-    // GitHub REST — the identity pass.
-    if (host === "api.github.com") {
-      if (/\/users\/fixturenew$/.test(url)) return json(GITHUB_PROFILE);
-      if (/\/users\/fixtureveil$/.test(url)) return json({ ...GITHUB_PROFILE, login: "fixtureveil", html_url: "https://github.com/fixtureveil" });
-      if (/\/users\/[^/]+\/repos/.test(url)) return json([{ full_name: "fixturenew/site", fork: false }]);
-      if (/\/repos\/[^/]+\/[^/]+\/commits/.test(url)) {
+      // GitHub REST — the identity pass.
+      if (host === "api.github.com") {
+        if (/\/users\/fixturenew$/.test(url)) return json(GITHUB_PROFILE);
+        if (/\/users\/fixtureveil$/.test(url)) return json({ ...GITHUB_PROFILE, login: "fixtureveil", html_url: "https://github.com/fixtureveil" });
+        if (/\/users\/[^/]+\/repos/.test(url)) return json([{ full_name: "fixturenew/site", fork: false }]);
+        if (/\/repos\/[^/]+\/[^/]+\/commits/.test(url)) {
+          return json([
+            {
+              commit: { author: { name: "Rohan Sharma", email: "rohan.sharma@personal.example", date: "2023-05-01T00:00:00Z" } },
+              author: { login: "fixturenew" },
+            },
+          ]);
+        }
+        return json({ message: "Not Found" }, 404);
+      }
+
+      // Reddit archive hosts: an empty page set (not an error) so a run with no
+      // cached corpus falls through to the live-agent path immediately instead of
+      // grinding through retries and politeness sleeps.
+      if (/arctic-shift|pullpush/.test(host)) return json({ data: [] });
+
+      // Wayback CDX — the archive pass.
+      if (host === "web.archive.org") {
         return json([
-          {
-            commit: { author: { name: "Rohan Sharma", email: "rohan.sharma@personal.example", date: "2023-05-01T00:00:00Z" } },
-            author: { login: "fixturenew" },
-          },
+          ["original", "timestamp", "statuscode"],
+          [`https://x.com/fixtureveil`, "20190401120000", "200"],
+          [`https://x.com/fixtureveil`, "20220101120000", "200"],
         ]);
       }
-      return json({ message: "Not Found" }, 404);
+
+      // Existence probes: a designed part of the footprint, not an escape.
+      // 404 for every probe host = "no profile there", which is what most of a
+      // real audit sees.
+      if (PROBE_HOSTS.has(host)) return new Response("not found", { status: 404 });
+
+      // Personal site linked from the GitHub profile, followed by the real
+      // site follower. Reachable because `node:dns/promises` is mocked above:
+      // the follower resolves (fail closed) before it connects, and the fixture
+      // hostnames are reserved `.example` names that do not resolve for real.
+      if (host === "fixturelabs.example") {
+        return new Response(
+          `<html><body><a href="mailto:rohan.sharma@personal.example">mail</a><a href="/about">about</a>Fixture Labs</body></html>`,
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+
+      // The sweep chases a custom (non-freemail) email domain — designed.
+      if (host === "personal.example") return new Response("not found", { status: 404 });
+
+      // Anything else is a test bug: this run must not reach the internet.
+      unregisteredHosts.add(host);
+      return new Response("unregistered host", { status: 404 });
+    } finally {
+      netInFlight--;
     }
-
-    // Reddit archive hosts: an empty page set (not an error) so a run with no
-    // cached corpus falls through to the live-agent path immediately instead of
-    // grinding through retries and politeness sleeps.
-    if (/arctic-shift|pullpush/.test(host)) return json({ data: [] });
-
-    // Wayback CDX — the archive pass.
-    if (host === "web.archive.org") {
-      return json([
-        ["original", "timestamp", "statuscode"],
-        [`https://x.com/fixtureveil`, "20190401120000", "200"],
-        [`https://x.com/fixtureveil`, "20220101120000", "200"],
-      ]);
-    }
-
-    // Existence probes: a designed part of the footprint, not an escape.
-    // 404 for every probe host = "no profile there", which is what most of a
-    // real audit sees.
-    if (PROBE_HOSTS.has(host)) return new Response("not found", { status: 404 });
-
-    // Personal site linked from the GitHub profile.
-    if (host === "fixturelabs.example") {
-      return new Response(
-        `<html><body><a href="mailto:rohan.sharma@personal.example">mail</a><a href="/about">about</a>Fixture Labs</body></html>`,
-        { status: 200, headers: { "content-type": "text/html" } },
-      );
-    }
-
-    // The sweep chases a custom (non-freemail) email domain — designed.
-    if (host === "personal.example") return new Response("not found", { status: 404 });
-
-    // Anything else is a test bug: this run must not reach the internet.
-    unregisteredHosts.add(host);
-    return new Response("unregistered host", { status: 404 });
-  } finally {
-    netInFlight--;
-  }
-}) as typeof fetch;
+  }) as typeof fetch;
+}
 
 /* ── Seeded Reddit corpus ────────────────────────────────────────────────── */
 
@@ -354,6 +400,11 @@ interface AuditOutcome {
 let outcome: AuditOutcome;
 
 beforeAll(async () => {
+  // Global state (env + fetch) is installed HERE, not at module scope, and
+  // restored in afterAll: a module-scope stub survives a failed import and
+  // leaks the fake network into whatever runs next in the process.
+  snapshotEnv();
+  installFetchStub();
   dataDir = mkdtempSync(join(tmpdir(), "osint-mock-"));
   seedCorpus(dataDir);
 
@@ -417,9 +468,12 @@ beforeAll(async () => {
 afterAll(() => {
   firecrawlServer?.stop(true);
   globalThis.fetch = realFetch;
-  delete process.env.TWITTER_CLI_BIN;
-  delete process.env.OSINT_IO_CONCURRENCY;
+  restoreEnv();
   if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+  // Restores spy mocks only — it does NOT unregister mock.module() replacements
+  // (verified: the re-imported module still returns the canned factory). Real
+  // isolation comes from `bun test --isolate`; see the file header.
+  mock.restore();
 });
 
 /** A fake `twitter` CLI that speaks the real envelope contract. Written as a
@@ -539,6 +593,13 @@ describe("mock end-to-end runAudit", () => {
 
   test("nothing escaped to an unregistered host", () => {
     expect([...unregisteredHosts]).toEqual([]);
+  });
+
+  test("the personal-site follow path runs through the injected resolver", () => {
+    // The follower's destination policy resolves before connecting (fail
+    // closed), so this route is only reachable via the stubbed resolver above.
+    // Asserting the hit keeps that path exercised instead of silently skipped.
+    expect(fetchHits.some((h) => h.host === "fixturelabs.example")).toBe(true);
   });
 
   test("the provider call budget is the calibrated one (no chunk amplification)", () => {

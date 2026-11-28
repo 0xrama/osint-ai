@@ -62,7 +62,9 @@ export interface GitHubIdentity {
 }
 
 export interface GitHubPassResult {
-  /** Logins actually queried (valid-shape, deduped). */
+  /** Logins whose profile request was actually ISSUED (valid-shape, deduped,
+   *  budget/rate-limit aware) — a handle the budget gate skipped is not here,
+   *  so the rendered "N login(s) probed" cannot overstate coverage. */
   queried: string[];
   identities: GitHubIdentity[];
   /** True if the pass stopped early because GitHub rate-limited us. */
@@ -199,6 +201,25 @@ export interface GitHubPassDeps {
   ghGet?: (url: string) => Promise<{ status: number; json: any } | null>;
 }
 
+/** Options for one pass. `maxRequests` is the shared request budget (see
+ *  runGitHubPass); tests set it small to pin the budget contract. */
+export interface GitHubPassOptions {
+  maxSeeds?: number;
+  reposPerUser?: number;
+  maxRequests?: number;
+  deps?: GitHubPassDeps;
+}
+
+/** Budget for a whole pass. One pass over the default 8 seeds costs at most
+ *  8 × (1 profile + 1 repo list + 3 commit pages) = 40 requests, so that is the
+ *  unauth ceiling — it covers a full pass and still leaves the alt-lead
+ *  closure's re-run (a handful of handles) room before the hourly wall, where a
+ *  403 stops the pass politely rather than letting it burn the rest of the hour.
+ *  A token lifts the ceiling far past anything one audit spends. */
+export function defaultRequestBudget(): number {
+  return process.env.GITHUB_TOKEN ? 400 : 40;
+}
+
 /** Build a GitHubPassDeps from eval fixture inputs. */
 export function buildGitHubDepsFromFixture(
   profiles: Record<string, any>,
@@ -241,7 +262,7 @@ export function buildGitHubDepsFromFixture(
  */
 export async function runGitHubPass(
   seeds: string[],
-  opts: { maxSeeds?: number; reposPerUser?: number; deps?: GitHubPassDeps } = {},
+  opts: GitHubPassOptions = {},
   onProgress?: (msg: string) => void,
 ): Promise<GitHubPassResult> {
   const maxSeeds = opts.maxSeeds ?? 8;
@@ -260,9 +281,35 @@ export async function runGitHubPass(
 
   const identities: GitHubIdentity[] = [];
   let rateLimited = false;
+  // Logins whose PROFILE request was actually issued. `queried` reports this,
+  // not the selected list: a login skipped by the budget gate or the rate-limit
+  // flag was never looked at, and the report must not claim it was probed.
+  const probed: string[] = [];
   onProgress?.(`[github-pass] Probing ${logins.length} handle(s) on the GitHub API...`);
 
   const doGhGet = opts.deps?.ghGet ?? ghGet;
+
+  // ONE request budget for every GitHub lookup in this pass — profiles, repo
+  // lists and commit pages alike — not a per-login allowance. Two reasons:
+  //   - unauth GitHub is 60 req/h and the alt-lead closure runs this pass a
+  //     second time in the same audit, so per-login budgets multiply into a
+  //     wall that ends both passes mid-way (the old sequential loop inherited
+  //     the global wall from being serial; the pooled version does not).
+  //   - a budget also caps the BURST. Eight logins at concurrency 4 are 4
+  //     profile reads plus 4 sub-fans of up to 4 commit reads; nothing in the
+  //     pool knows the total, so a shared counter is the only place that does.
+  let budget = Math.max(0, opts.maxRequests ?? defaultRequestBudget());
+  let requests = 0;
+  const gatedGhGet = async (url: string): Promise<{ status: number; json: any } | null> => {
+    // The same gate covers `rateLimited`: once GitHub pushes back, in-flight
+    // probes stop issuing commit reads instead of finishing their fan-out.
+    if (rateLimited || budget <= 0) return null;
+    budget--;
+    requests++;
+    const res = await doGhGet(url).catch(() => null);
+    if (res && (res.status === 403 || res.status === 429)) rateLimited = true;
+    return res;
+  };
 
   // Logins are independent probes, so they run concurrently (the per-login
   // cost is 1 profile + up to 10 repo-commit reads). Results are assembled in
@@ -270,11 +317,12 @@ export async function runGitHubPass(
   // `rateLimited` flag stops new probes as soon as GitHub pushes back, which
   // preserves the polite-stop behavior of the old sequential loop.
   const probes = await mapPool(logins, ioConcurrency(3), async (login) => {
-    if (rateLimited) return { login } as const;
-    const userRes = await doGhGet(
+    if (rateLimited || budget <= 0) return { login } as const;
+    const userRes = await gatedGhGet(
       `https://api.github.com/users/${encodeURIComponent(login)}`,
-    ).catch(() => null);
+    );
     if (!userRes) return { login } as const;
+    probed.push(login); // the request was issued, whatever the status
     if (userRes.status === 403 || userRes.status === 429) {
       rateLimited = true;
       return { login, rateLimited: true } as const;
@@ -282,7 +330,7 @@ export async function runGitHubPass(
     if (userRes.status !== 200 || !userRes.json) return { login } as const; // 404: not on GitHub
 
     const u = userRes.json;
-    const { authors: commitAuthors, stats: commitStats } = await fetchCommitAuthors(login, reposPerUser, 8, doGhGet);
+    const { authors: commitAuthors, stats: commitStats } = await fetchCommitAuthors(login, reposPerUser, 8, gatedGhGet);
     return {
       login,
       identity: {
@@ -324,7 +372,14 @@ export async function runGitHubPass(
     onProgress?.(`[github-pass] ${p.login}: ✔ profile found${leaks ? ` — ${leaks}` : " (no leaked fields)"}${excl}`);
   }
 
-  return { queried: logins, identities, rateLimited };
+  if (budget <= 0 && !rateLimited) {
+    const skipped = logins.length - probed.length;
+    onProgress?.(
+      `[github-pass] Request budget spent (${requests} request(s), ${logins.length} handle(s) selected, ${skipped} not probed) — stopping before GitHub rate-limits the rest of the audit.`,
+    );
+  }
+
+  return { queried: probed, identities, rateLimited };
 }
 
 /**

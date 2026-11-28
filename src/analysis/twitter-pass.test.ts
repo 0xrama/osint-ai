@@ -245,6 +245,46 @@ describe("runTwitterPass", () => {
     expect(result.results.length).toBe(1);
     expect(result.results[0].profile).toBeUndefined();
   });
+
+  test("non-handle seeds never reach twitter-cli", async () => {
+    const calls: string[][] = [];
+    const exec: TwitterDeps["exec"] = async (args) => {
+      calls.push(args);
+      return { stdout: envelope(notFound()), code: 0 };
+    };
+    const result = await runTwitterPass(
+      ["https://evil.example/x", "--max", "a b", "@"],
+      { deps: { exec } },
+      () => {},
+    );
+    expect(result.results).toEqual([]);
+    // Only the operator/status probe may run; no seed became a CLI destination.
+    expect(calls.filter((args) => args[0] === "user")).toEqual([]);
+  });
+});
+
+describe("seed handle shape gate", () => {
+  test("non-handle shapes are refused before invoking the CLI", async () => {
+    const calls: string[][] = [];
+    const exec: TwitterDeps["exec"] = async (args) => {
+      calls.push(args);
+      return { stdout: envelope(notFound()), code: 0 };
+    };
+    for (const bad of ["https://evil.example/x", "--max", "a/b", "user name", "x".repeat(16)]) {
+      expect(await fetchTwitterUser(bad, { exec })).toBeNull();
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("@-prefixed handles are normalized, not refused", async () => {
+    const calls: string[][] = [];
+    const exec: TwitterDeps["exec"] = async (args) => {
+      calls.push(args);
+      return { stdout: envelope(notFound()), code: 0 };
+    };
+    await fetchTwitterUser("@fixturenew", { exec });
+    expect(calls).toEqual([["user", "fixturenew", "--json"]]);
+  });
 });
 
 /* ── Fetcher envelope parsing (shape contract with twitter-cli) ────────── */
