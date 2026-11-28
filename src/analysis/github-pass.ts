@@ -25,6 +25,7 @@
  * stops politely instead of hammering the API.
  */
 
+import { ioConcurrency, mapPool } from "./concurrency.ts";
 import { isContentlessEmail } from "./text-heuristics.ts";
 
 export interface GitHubCommitAuthor {
@@ -164,16 +165,24 @@ async function fetchCommitAuthors(
     .filter((r: any) => !r?.fork && typeof r?.full_name === "string")
     .slice(0, reposPerUser) as Array<{ full_name: string }>;
 
+  // Repo commit pages are independent reads, so they fetch concurrently. The
+  // owner-commit selection below then runs serially over the responses in
+  // repos order, because `seen` dedupes the same commit author across repos and
+  // the surviving `repo` attribution must not depend on response arrival order.
+  const responses = await mapPool(repos, ioConcurrency(3), (repo) =>
+    ghGetFn(`https://api.github.com/repos/${repo.full_name}/commits?per_page=${commitsPerRepo}`).catch(
+      () => null,
+    ),
+  );
+
   const seen = new Set<string>();
   const out: GitHubCommitAuthor[] = [];
   let scanned = 0;
   let excluded = 0;
-  for (const repo of repos) {
-    const commitsRes = await ghGetFn(
-      `https://api.github.com/repos/${repo.full_name}/commits?per_page=${commitsPerRepo}`,
-    );
+  for (let i = 0; i < repos.length; i++) {
+    const commitsRes = responses[i];
     if (!commitsRes?.json || !Array.isArray(commitsRes.json)) continue;
-    const pick = selectOwnerCommits(commitsRes.json, login, repo.full_name, seen);
+    const pick = selectOwnerCommits(commitsRes.json, login, repos[i].full_name, seen);
     out.push(...pick.authors);
     scanned += pick.scanned;
     excluded += pick.excluded;
@@ -255,43 +264,64 @@ export async function runGitHubPass(
 
   const doGhGet = opts.deps?.ghGet ?? ghGet;
 
-  for (const login of logins) {
+  // Logins are independent probes, so they run concurrently (the per-login
+  // cost is 1 profile + up to 10 repo-commit reads). Results are assembled in
+  // logins order afterwards to keep the identity list deterministic. A shared
+  // `rateLimited` flag stops new probes as soon as GitHub pushes back, which
+  // preserves the polite-stop behavior of the old sequential loop.
+  const probes = await mapPool(logins, ioConcurrency(3), async (login) => {
+    if (rateLimited) return { login } as const;
     const userRes = await doGhGet(
       `https://api.github.com/users/${encodeURIComponent(login)}`,
-    );
-    if (!userRes) return { queried: logins, identities, rateLimited };
+    ).catch(() => null);
+    if (!userRes) return { login } as const;
     if (userRes.status === 403 || userRes.status === 429) {
       rateLimited = true;
-      onProgress?.(`[github-pass] Rate-limited by GitHub (60 req/h unauth); set GITHUB_TOKEN to raise the cap.`);
-      return { queried: logins, identities, rateLimited };
+      return { login, rateLimited: true } as const;
     }
-    if (userRes.status !== 200 || !userRes.json) continue; // 404: not on GitHub
+    if (userRes.status !== 200 || !userRes.json) return { login } as const; // 404: not on GitHub
 
     const u = userRes.json;
     const { authors: commitAuthors, stats: commitStats } = await fetchCommitAuthors(login, reposPerUser, 8, doGhGet);
-    identities.push({
-      login: String(u.login ?? login),
-      url: String(u.html_url ?? `https://github.com/${login}`),
-      name: u.name ? String(u.name) : undefined,
-      company: u.company ? String(u.company) : undefined,
-      location: u.location ? String(u.location) : undefined,
-      blog: u.blog ? String(u.blog) : undefined,
-      email: u.email ? String(u.email).toLowerCase() : undefined,
-      bio: u.bio ? String(u.bio) : undefined,
-      twitterUsername: u.twitter_username ? String(u.twitter_username) : undefined,
-      accountCreated: u.created_at ? String(u.created_at).slice(0, 10) : undefined,
-      commitAuthors,
-      commitStats,
-    });
+    return {
+      login,
+      identity: {
+        login: String(u.login ?? login),
+        url: String(u.html_url ?? `https://github.com/${login}`),
+        name: u.name ? String(u.name) : undefined,
+        company: u.company ? String(u.company) : undefined,
+        location: u.location ? String(u.location) : undefined,
+        blog: u.blog ? String(u.blog) : undefined,
+        email: u.email ? String(u.email).toLowerCase() : undefined,
+        bio: u.bio ? String(u.bio) : undefined,
+        twitterUsername: u.twitter_username ? String(u.twitter_username) : undefined,
+        accountCreated: u.created_at ? String(u.created_at).slice(0, 10) : undefined,
+        commitAuthors,
+        commitStats,
+      } satisfies GitHubIdentity,
+      firstName: u.name ? String(u.name) : undefined,
+      firstEmail: u.email ? String(u.email) : undefined,
+      firstBlog: u.blog ? String(u.blog) : undefined,
+      commitCount: commitAuthors.length,
+      excluded: commitStats.excluded,
+    } as const;
+  });
 
+  for (const p of probes) {
+    if ("rateLimited" in p && p.rateLimited) {
+      onProgress?.(`[github-pass] Rate-limited by GitHub (60 req/h unauth); set GITHUB_TOKEN to raise the cap.`);
+      continue;
+    }
+    if (!("identity" in p) || !p.identity) continue;
+    identities.push(p.identity);
     const leaks = [
-      u.name ? `name=${u.name}` : null,
-      u.email ? `email=${u.email}` : null,
-      u.blog ? `blog=${u.blog}` : null,
-      commitAuthors.length > 0 ? `${commitAuthors.length} commit identity(ies)` : null,
+      p.firstName ? `name=${p.firstName}` : null,
+      p.firstEmail ? `email=${p.firstEmail}` : null,
+      p.firstBlog ? `blog=${p.firstBlog}` : null,
+      p.commitCount > 0 ? `${p.commitCount} commit identity(ies)` : null,
     ].filter(Boolean).join(", ");
-    const excl = commitStats.excluded > 0 ? ` (${commitStats.excluded} collaborator/bot commit(s) excluded)` : "";
-    onProgress?.(`[github-pass] ${login}: ✔ profile found${leaks ? ` — ${leaks}` : " (no leaked fields)"}${excl}`);
+    const excl = p.excluded > 0 ? ` (${p.excluded} collaborator/bot commit(s) excluded)` : "";
+    onProgress?.(`[github-pass] ${p.login}: ✔ profile found${leaks ? ` — ${leaks}` : " (no leaked fields)"}${excl}`);
   }
 
   return { queried: logins, identities, rateLimited };

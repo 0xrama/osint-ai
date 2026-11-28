@@ -48,6 +48,7 @@ import {
 } from "./extract.ts";
 import { generateDriftVariants, groupDriftKeys } from "./handle-drift.ts";
 import { followWebsite } from "./site-follower.ts";
+import { ioConcurrency, mapPool } from "./concurrency.ts";
 import { RESERVED_SEED_WORDS, isSeededHandleWord } from "./text-heuristics.ts";
 
 export { RESERVED_SEED_WORDS, isSeededHandleWord };
@@ -712,24 +713,36 @@ export async function runDeterministicWebSweep(
     );
   }
 
-  /** Search-round: fire queries for a seed, collect candidates mentioning it. */
+  /** Search-round: fire queries for a seed, collect candidates mentioning it.
+   *
+   * Queries are independent, so they run through the shared pool rather than
+   * one at a time; the candidate pass below still runs in QUERY ORDER so the
+   * candidate map (and therefore scrape order, extraction order and report
+   * ordering) is deterministic regardless of which response landed first. */
   async function runSearchRound(seed: string, queries: string[]): Promise<void> {
-    for (const query of queries) {
-      queriesFired.push(query);
-      let results: Awaited<ReturnType<typeof searchWeb>> = [];
+    const settled = await mapPool(queries, ioConcurrency(), async (query) => {
       try {
-        results = await doSearch(query, { limit: 5 });
+        // scrape:false — the sweep reads only title/description/url and
+        // scrapes the survivors itself. Asking Firecrawl's /search to also
+        // render+scrape five pages per query paid for ~425 page renders a run
+        // whose markdown was then discarded. The LLM's web_search tool keeps
+        // the previews, so the flag is per-call.
+        return await doSearch(query, { limit: 5, scrape: false });
       } catch (err: any) {
         onProgress?.(`[web-sweep] search failed (${query}): ${err?.message ?? err}`);
-        continue;
+        return [] as Awaited<ReturnType<typeof searchWeb>>;
       }
-      for (const r of results) {
+    });
+
+    for (let i = 0; i < queries.length; i++) {
+      queriesFired.push(queries[i]);
+      for (const r of settled[i]) {
         // Count search results for reporting, but do NOT store the snippet
         // text — snippets are not read pages and must not feed extraction.
         if (r?.url) searchResultsSeen++;
+        if (!r?.url) continue;
         const norm = r.url.replace(/\/$/, "");
         if (
-          r.url &&
           mentionsSeed(r.title, r.description, r.url, seed) &&
           worthScraping(r.url) &&
           !candidateMap.has(r.url) &&
@@ -746,63 +759,91 @@ export async function runDeterministicWebSweep(
     }
   }
 
-  /** Scrape pending candidates + their chased links until the budget is spent. */
+  /**
+   * Scrape pending candidates + their chased links until the budget is spent.
+   *
+   * Batch shape: claim up to the remaining budget synchronously (so the count
+   * is exact despite concurrency), fetch the batch through the pool, then run
+   * the bridge/link-chase bookkeeping for the batch IN INPUT ORDER. Fetching is
+   * where the wall clock was — 25 serial scrapes at 5–15 s each — while the
+   * bookkeeping is pure and must stay ordered for deterministic output.
+   */
   async function scrapeWithBudget(roundSeeds: string[]): Promise<void> {
     // Known handles for generalized bridge detection: the audited username plus
     // every seed that drove a round. A page owned by handle C mentioning any of
     // these is a stale cross-reference edge in the identity graph.
     const knownHandles = [username, ...roundSeeds];
+    const limit = ioConcurrency();
 
-    const scrapeOne = async (c: CandidateProfile): Promise<void> => {
-      if (c.scraped || scrapedCount >= maxScrapes) return;
-      scrapedCount++;
-      c.scraped = true;
-      const page = await scrapeCandidate(c.url, doScrape, doFollowSite);
-      if (!page) return;
-      scrapedPages.push({ source: c.url, text: page.text });
-      c.ownerHandle = profileRootHandle(c.url) ?? undefined;
-
-      // Bridge edges against ALL known handles (not just the audited one):
-      // token mentions, anchor-rename links and profile links.
-      if (c.ownerHandle) {
-        mergeBridgeEvidence(
-          bridgeEvidence,
-          c,
-          detectBridgesOnPage(c.url, page.text, c.ownerHandle, knownHandles),
-        );
+    const claim = (queue: Iterable<CandidateProfile>, onlyPrimaries: boolean): CandidateProfile[] => {
+      const batch: CandidateProfile[] = [];
+      for (const c of queue) {
+        if (scrapedCount >= maxScrapes) break;
+        if (c.scraped) continue;
+        if (onlyPrimaries && c.origin === "chase") continue;
+        c.scraped = true;
+        scrapedCount++;
+        batch.push(c);
       }
+      return batch;
+    };
 
-      // Link chase (primaries only — no recursive crawling). Aggregator pages
-      // and personal domains linked from a profile are the owner's own
-      // identity directory.
-      if (c.origin !== "chase") {
-        const chase = chaseableLinks(page.links, (u) => {
-          const n = u.replace(/\/$/, "");
-          return candidateMap.has(n) || candidateMap.has(u) || chaseQueue.some((x) => x.url === n);
-        });
-        for (const u of chase) {
-          chaseQueue.push({
-            url: u,
-            title: "(followed from page links)",
-            scraped: false,
-            origin: "chase",
+    const fetchOne = async (c: CandidateProfile) => {
+      try {
+        return await scrapeCandidate(c.url, doScrape, doFollowSite);
+      } catch (err: any) {
+        onProgress?.(`[web-sweep] scrape failed (${c.url}): ${err?.message ?? err}`);
+        return null;
+      }
+    };
+
+    const runBatch = async (batch: CandidateProfile[]): Promise<void> => {
+      const pages = await mapPool(batch, limit, fetchOne);
+      for (let i = 0; i < batch.length; i++) {
+        const c = batch[i];
+        const page = pages[i];
+        if (!page) continue;
+        scrapedPages.push({ source: c.url, text: page.text });
+        c.ownerHandle = profileRootHandle(c.url) ?? undefined;
+
+        // Bridge edges against ALL known handles (not just the audited one):
+        // token mentions, anchor-rename links and profile links.
+        if (c.ownerHandle) {
+          mergeBridgeEvidence(
+            bridgeEvidence,
+            c,
+            detectBridgesOnPage(c.url, page.text, c.ownerHandle, knownHandles),
+          );
+        }
+
+        // Link chase (primaries only — no recursive crawling). Aggregator pages
+        // and personal domains linked from a profile are the owner's own
+        // identity directory.
+        if (c.origin !== "chase") {
+          const chase = chaseableLinks(page.links, (u) => {
+            const n = u.replace(/\/$/, "");
+            return candidateMap.has(n) || candidateMap.has(u) || chaseQueue.some((x) => x.url === n);
           });
+          for (const u of chase) {
+            chaseQueue.push({
+              url: u,
+              title: "(followed from page links)",
+              scraped: false,
+              origin: "chase",
+            });
+          }
         }
       }
     };
 
-    for (const c of candidateMap.values()) {
-      if (c.origin === "chase") continue;
-      await scrapeOne(c).catch((err: any) =>
-        onProgress?.(`[web-sweep] scrape failed (${c.url}): ${err?.message ?? err}`),
-      );
-    }
-    // Drain the chase queue within the remaining budget.
-    let idx = 0;
-    while (idx < chaseQueue.length && scrapedCount < maxScrapes) {
-      const c = chaseQueue[idx++];
-      if (c.scraped) continue;
-      await scrapeOne(c).catch(() => undefined);
+    await runBatch(claim(candidateMap.values(), true));
+    // Drain the chase queue within the remaining budget. Chased pages can
+    // enqueue more chases, so keep claiming until nothing is left or the
+    // budget is spent.
+    while (scrapedCount < maxScrapes) {
+      const batch = claim(chaseQueue, false);
+      if (batch.length === 0) break;
+      await runBatch(batch);
     }
   }
 

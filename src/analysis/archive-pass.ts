@@ -57,6 +57,8 @@ export interface ArchivePassDeps {
   fetchJson?: (url: string) => Promise<any>;
 }
 
+import { ioConcurrency, mapPool } from "./concurrency.ts";
+
 const CDX_ENDPOINT = "http://web.archive.org/cdx/search/cdx";
 /** NOTE: deliberately NO `collapse=urlkey`. With an exact-URL query every
  *  capture of the URL shares one urlkey, so collapse=urlkey would return a
@@ -68,7 +70,6 @@ function cdxUrl(pattern: string): string {
 
 const UA = "osint-ai/2.0 (research; archive pass)";
 const TIMEOUT_MS = 10_000;
-const POLITE_DELAY_MS = 250;
 const MAX_HANDLES_DEFAULT = 2;
 
 /** Real-network fetchJson: 10s hard timeout, never throws (null on failure —
@@ -87,7 +88,6 @@ async function defaultFetchJson(url: string): Promise<any> {
   }
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** CDX JSON is an array of arrays: row 0 is the header
  *  ["url","timestamp","original","mimetype","statuscode","digest","length"].
@@ -149,21 +149,24 @@ export async function runArchivePass(
     `[archive-pass] Querying Wayback CDX for ${archiveHandles.length} handle(s) × ${profilePatterns("x").length} platforms...`,
   );
 
-  const byUrl = new Map<string, ArchiveSnapshot>();
-  for (const handle of archiveHandles) {
-    for (const pattern of profilePatterns(handle)) {
-      // Per-query resilience: the CDX API wobbles constantly — a failed
-      // query just means "no data for this URL", never an abort.
-      try {
-        const json = await fetchJson(cdxUrl(pattern));
-        mergeRows(json, byUrl);
-      } catch {
-        // swallowed: this pattern contributes nothing
-      }
-      // Politeness only on the real network path — injected fakes (tests)
-      // run instantly.
-      if (!injected) await sleep(POLITE_DELAY_MS);
+  // Every (handle, platform-pattern) query is independent, so they run through
+  // the pool instead of one at a time. Responses are merged in the original
+  // query order afterwards so the snapshot list (and the rendered report) stays
+  // deterministic no matter which response landed first.
+  const patterns = archiveHandles.flatMap((handle) => profilePatterns(handle));
+  const responses = await mapPool(patterns, ioConcurrency(3), async (pattern) => {
+    // Per-query resilience: the CDX API wobbles constantly — a failed
+    // query just means "no data for this URL", never an abort.
+    try {
+      return await fetchJson(cdxUrl(pattern));
+    } catch {
+      return null; // this pattern contributes nothing
     }
+  });
+
+  const byUrl = new Map<string, ArchiveSnapshot>();
+  for (const json of responses) {
+    if (json) mergeRows(json, byUrl);
   }
 
   const snapshots = [...byUrl.values()];

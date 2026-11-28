@@ -17,6 +17,8 @@
  * Adapted from the "deanonymizer" reference project's link-follower.
  */
 
+import { ioConcurrency, mapPool } from "./concurrency.ts";
+
 const MAX_BYTES = 2_000_000;
 const TIMEOUT_MS = 10_000;
 const MAX_EXTRA_PAGES = 5;
@@ -202,16 +204,21 @@ export async function followWebsite(
     return aScore - bScore;
   });
 
+  // Sub-pages are independent, so they fetch concurrently and get assembled
+  // afterwards in priority order — the text budget is applied at assembly time,
+  // which keeps the output byte-identical to the serial version.
+  const subs = links.slice(0, MAX_EXTRA_PAGES);
+  const pages = await mapPool(subs, ioConcurrency(), (sub) => fetchRaw(sub).catch(() => null));
+
   const parts: string[] = [`=== ${url} ===\n${root.text}`];
   let total = root.text.length;
-
-  for (const sub of links.slice(0, MAX_EXTRA_PAGES)) {
+  for (let i = 0; i < subs.length; i++) {
     if (total >= MAX_TOTAL_TEXT) break;
-    const r = await fetchRaw(sub);
+    const r = pages[i];
     if (!r?.text) continue;
     const slice = r.text.slice(0, Math.max(0, MAX_TOTAL_TEXT - total));
     if (!slice) break;
-    parts.push(`=== ${sub} ===\n${slice}`);
+    parts.push(`=== ${subs[i]} ===\n${slice}`);
     total += slice.length;
   }
 

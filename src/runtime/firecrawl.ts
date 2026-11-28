@@ -68,7 +68,22 @@ async function fetchWithTimeout(
 	throw lastErr;
 }
 
-export async function searchWeb(query: string, opts: { limit?: number } = {}): Promise<FirecrawlSearchResult[]> {
+/**
+ * Firecrawl search.
+ *
+ * `scrape: false` asks for search results ONLY. That matters because Firecrawl's
+ * /search with `scrapeOptions` renders and scrapes every result page inside the
+ * same request — five full page renders per query, which is the dominant cost
+ * of a search. The deterministic sweep reads only title/description/url and
+ * scrapes its own survivors with its own options (`onlyMainContent:false` so
+ * bios and sidebars survive), so it must not pay for previews it discards. The
+ * LLM's `web_search` tool does read the inline markdown, so previews stay on by
+ * default.
+ */
+export async function searchWeb(
+	query: string,
+	opts: { limit?: number; scrape?: boolean } = {},
+): Promise<FirecrawlSearchResult[]> {
 	const limit = Math.min(Math.max(opts.limit ?? 5, 1), 10);
 	const response = await fetchWithTimeout(endpoint("/search"), {
 		method: "POST",
@@ -76,10 +91,14 @@ export async function searchWeb(query: string, opts: { limit?: number } = {}): P
 		body: JSON.stringify({
 			query,
 			limit,
-			scrapeOptions: {
-				formats: ["markdown"],
-				onlyMainContent: true,
-			},
+			...(opts.scrape === false
+				? {}
+				: {
+						scrapeOptions: {
+							formats: ["markdown"],
+							onlyMainContent: true,
+						},
+					}),
 		}),
 	}, SEARCH_TIMEOUT_MS);
 
