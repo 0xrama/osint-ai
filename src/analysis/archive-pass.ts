@@ -119,16 +119,15 @@ function mergeRows(json: any, into: Map<string, ArchiveSnapshot>): void {
 }
 
 /**
- * Query the Wayback CDX API for each handle's profile-URL patterns.
- * `subjectCreatedUtc` (unix seconds — the subject's Reddit cake day) is NOT
- * used here; it annotates in the renderers, flagging snapshots whose first
- * capture predates the account: possible pre-rename or defunct profiles.
+ * Query the Wayback CDX API for each handle's profile-URL patterns. The
+ * subject's cake day is not an input: the renderers annotate snapshots whose
+ * first capture predates the account (possible pre-rename/defunct profiles)
+ * from the sweep's profile read, which the caller owns.
  */
 export async function runArchivePass(
   handles: string[],
   opts: {
     maxHandles?: number;
-    subjectCreatedUtc?: number;
     deps?: ArchivePassDeps;
   } = {},
   onProgress?: (msg: string) => void,

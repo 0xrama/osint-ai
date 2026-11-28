@@ -1205,7 +1205,7 @@ export async function runDeepAnalysis(
     source: "jsonl",
   }));
 
-  const { kept } = heuristicFilter(typedPosts, typedComments);
+  const kept = heuristicFilter(typedPosts, typedComments);
   onProgress?.(
     `   Kept ${kept.length} items after heuristic filtering (removed ${totalRaw - kept.length} noise items)\n`,
   );

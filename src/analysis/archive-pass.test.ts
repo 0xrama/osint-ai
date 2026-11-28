@@ -102,7 +102,6 @@ describe("renderers", () => {
     const res = await runArchivePass(
       ["fixtureone"],
       {
-        subjectCreatedUtc: CAKE_DAY_2020,
         deps: { fetchJson: cdxRoute({ "twitter.com/fixtureone": CDX_TWITTER, "github.com/fixtureone": CDX_GITHUB }) },
       },
     );
@@ -123,7 +122,6 @@ describe("renderers", () => {
     const res = await runArchivePass(
       ["fixtureone"],
       {
-        subjectCreatedUtc: CAKE_DAY_2020,
         deps: { fetchJson: cdxRoute({ "twitter.com/fixtureone": CDX_TWITTER }) },
       },
     );

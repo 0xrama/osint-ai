@@ -458,10 +458,8 @@ describe("overallRisk + score", () => {
     expect(maxRisk("high", "high")).toBe("high");
   });
 
-  test("score monotonic sanity + bounds", () => {
+  test("the calibrated ladder is monotonic in evidence strength", () => {
     const lone = run({ structured: mkStructured([mkFinding("location", "Hyderabad", [])]) });
-    expect(lone.score).toBeGreaterThanOrEqual(0);
-    expect(lone.score).toBeLessThanOrEqual(100);
 
     const rich = run({
       structured: mkStructured([
@@ -472,7 +470,10 @@ describe("overallRisk + score", () => {
         mkGitHubIdentity({ login: "johndoe", name: "John Doe", location: "Hyderabad, India" }),
       ]),
     });
-    expect(rich.score).toBeGreaterThan(lone.score);
+    // The 0–100 gauge that used to live here was strictly redundant with this
+    // ladder, so the ladder carries the monotonicity assertion now.
+    expect(rich.overallRisk).not.toBe("low");
+    expect(maxRisk(lone.overallRisk, lone.overallRisk)).toBe("low");
   });
 });
 
@@ -482,7 +483,6 @@ describe("edge cases", () => {
   test("empty input returns an empty-but-valid result", () => {
     const res = run({});
     expect(res.clusters).toEqual([]);
-    expect(res.score).toBe(0);
     expect(res.overallRisk).toBe("low");
     expect(res.contradictions).toEqual([]);
     expect(res.verdict.exposureSeverity).toBe("low");
@@ -530,8 +530,6 @@ describe("edge cases", () => {
       webSweep: { username: "x", identifiers: { emails: [null], socialHandles: [null] } } as any,
     });
     expect(Array.isArray(malformed.clusters)).toBe(true);
-    expect(malformed.score).toBeGreaterThanOrEqual(0);
-    expect(malformed.score).toBeLessThanOrEqual(100);
   });
 
   test("freemail vs custom domain affects the custom-email bonus", () => {

@@ -95,8 +95,6 @@ export interface PersonEntity {
   emailNodes: string[];
   nameNodes: string[];
   confidence: "high" | "medium" | "low";
-  /** Strongest edge strength inside the component (0 when singleton). */
-  strongestEdge: number;
   /** True for the component containing the audited username's node. */
   isSubject: boolean;
 }
@@ -605,7 +603,6 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
       emailNodes: sorted.filter((id) => id.startsWith("email:")),
       nameNodes: names,
       confidence,
-      strongestEdge: internal.reduce((max, e) => Math.max(max, e.strength), 0),
       isSubject,
     });
   }

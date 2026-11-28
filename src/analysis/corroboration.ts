@@ -24,7 +24,7 @@
  * It clusters assertions about the same entity (handle / email / location /
  * employer / real name / age), counts INDEPENDENT sources per cluster, maps the
  * source breakdown to a calibrated low/medium/high confidence, detects
- * contradictions, and produces a 0–100 exposure score + an `overallRisk`
+ * contradictions, and produces a calibrated `overallRisk`
  * ladder that `runAudit` reconciles into the report's headline risk.
  *
  * Purity contract: no fetch, no LLM, no `Date.now()` in the scoring path (the
@@ -41,7 +41,7 @@ import { buildIdentityGraph, hasUnlinkedUsernameMatch, type IdentityGraph } from
 import type { GitHubPassResult, GitHubIdentity } from "./github-pass.ts";
 import { isReclaimedHandle, type TwitterPassResult } from "./twitter-pass.ts";
 import type { StructuredFindings, Finding, FindingCategory } from "./findings.ts";
-import { buildVerdict, emptyVerdict, type AuditVerdict } from "./evidence.ts";
+import { buildVerdict, emptyVerdict, isStrongIdentitySignal, type AuditVerdict, type Contradiction } from "./evidence.ts";
 
 /** The entity dimensions we cluster independent signals around. */
 export type SignalType =
@@ -103,8 +103,6 @@ export interface CorroborationCluster {
 /** The full corroboration verdict. */
 export interface CorroborationResult {
   clusters: CorroborationCluster[];
-  /** 0–100 deterministic aggregate exposure score */
-  score: number;
   /** mapped from clusters + contradictions to the report enum */
   overallRisk: Confidence;
   /** cross-type contradictions surfaced for the report (e.g. two cities) */
@@ -286,9 +284,7 @@ export function calibrateConfidence(
 }
 
 /** Signal types that directly attribute a real person (drive the risk ladder). */
-function strongIdentityType(t: SignalType): boolean {
-  return t === "real_name" || t === "email" || t === "handle";
-}
+const strongIdentityType = (t: SignalType): boolean => isStrongIdentitySignal(t);
 
 /**
  * Corroboration bonus for a handle's sweep tier.
@@ -1142,65 +1138,55 @@ function computeInner(
   }
 
   /* ── Contradiction detection ── */
-  const contradictions: string[] = [];
+  // Table-driven: the three intra-type rules differ only in which clusters may
+  // conflict and how many independent sources each side needs before the
+  // disagreement is worth reporting. Typed records are kept so the verdict
+  // never has to re-parse its own prose to recover the signal type.
+  const contradictions: Contradiction[] = [];
+
+  interface ConflictRule {
+    signalType: SignalType;
+    label: string;
+    minSources: number;
+    /** Extra guard: return false when the two values are compatible. */
+    conflicts?: (a: CorroborationCluster, b: CorroborationCluster) => boolean;
+  }
 
   // Intra-type: location / employer / real_name (clusters that didn't merge).
   const byType = (t: SignalType) => finalClusters.filter((c) => c.signalType === t);
-  const locationClusters = byType("location");
-  if (locationClusters.length >= 2) {
+  const CONFLICT_RULES: ConflictRule[] = [
+    { signalType: "location", label: "locations", minSources: 1 },
+    { signalType: "employer", label: "employers", minSources: 2 },
+    {
+      signalType: "real_name",
+      label: "real names",
+      minSources: 1,
+      // Two names sharing a token ("Rohan Sharma" / "R. Sharma") are two
+      // renderings of one person, not a contradiction.
+      conflicts: (a, b) => !nameTokens(a.value).some((t) => nameTokens(b.value).includes(t)),
+    },
+  ];
+
+  for (const rule of CONFLICT_RULES) {
+    const clusters = byType(rule.signalType);
+    if (clusters.length < 2) continue;
     const pairs: string[] = [];
-    for (let i = 0; i < locationClusters.length; i++) {
-      for (let j = i + 1; j < locationClusters.length; j++) {
-        const a = locationClusters[i];
-        const b = locationClusters[j];
-        if (a.independentSources >= 1 && b.independentSources >= 1) {
-          pairs.push(`${a.value} vs ${b.value}`);
-          a.contradictions = [...(a.contradictions ?? []), b.value];
-          b.contradictions = [...(b.contradictions ?? []), a.value];
-        }
+    for (let i = 0; i < clusters.length; i++) {
+      for (let j = i + 1; j < clusters.length; j++) {
+        const a = clusters[i];
+        const b = clusters[j];
+        if (a.independentSources < rule.minSources || b.independentSources < rule.minSources) continue;
+        if (rule.conflicts && !rule.conflicts(a, b)) continue;
+        pairs.push(`${a.value} vs ${b.value}`);
+        a.contradictions = [...(a.contradictions ?? []), b.value];
+        b.contradictions = [...(b.contradictions ?? []), a.value];
       }
     }
     if (pairs.length > 0) {
-      contradictions.push(`Conflicting locations: ${pairs.sort().join("; ")}`);
-    }
-  }
-  const employerClusters = byType("employer");
-  if (employerClusters.length >= 2) {
-    const pairs: string[] = [];
-    for (let i = 0; i < employerClusters.length; i++) {
-      for (let j = i + 1; j < employerClusters.length; j++) {
-        const a = employerClusters[i];
-        const b = employerClusters[j];
-        if (a.independentSources >= 2 && b.independentSources >= 2) {
-          pairs.push(`${a.value} vs ${b.value}`);
-          a.contradictions = [...(a.contradictions ?? []), b.value];
-          b.contradictions = [...(b.contradictions ?? []), a.value];
-        }
-      }
-    }
-    if (pairs.length > 0) {
-      contradictions.push(`Conflicting employers: ${pairs.sort().join("; ")}`);
-    }
-  }
-  const nameClusters = byType("real_name");
-  if (nameClusters.length >= 2) {
-    const pairs: string[] = [];
-    for (let i = 0; i < nameClusters.length; i++) {
-      for (let j = i + 1; j < nameClusters.length; j++) {
-        const a = nameClusters[i];
-        const b = nameClusters[j];
-        const aTok = nameTokens(a.value);
-        const bTok = nameTokens(b.value);
-        const shared = aTok.some((t) => bTok.includes(t));
-        if (!shared && a.independentSources >= 1 && b.independentSources >= 1) {
-          pairs.push(`${a.value} vs ${b.value}`);
-          a.contradictions = [...(a.contradictions ?? []), b.value];
-          b.contradictions = [...(b.contradictions ?? []), a.value];
-        }
-      }
-    }
-    if (pairs.length > 0) {
-      contradictions.push(`Conflicting real names: ${pairs.sort().join("; ")}`);
+      contradictions.push({
+        signalType: rule.signalType,
+        description: `Conflicting ${rule.label}: ${pairs.sort().join("; ")}`,
+      });
     }
   }
 
@@ -1217,35 +1203,27 @@ function computeInner(
       if (createdYear <= 0) continue;
       const openAge = age - (currentYear - createdYear);
       if (openAge < 8 || age < 10 || age > 100) {
-        contradictions.push(
-          `Age estimate (${age}) inconsistent with GitHub account created ${createdYear}`,
-        );
+        contradictions.push({
+          signalType: "age",
+          description: `Age estimate (${age}) inconsistent with GitHub account created ${createdYear}`,
+        });
         ageCl.contradictions = [...(ageCl.contradictions ?? []), `GitHub account created ${createdYear}`];
       }
     }
   }
 
   // Dedupe contradictions (stable).
-  const uniqueContradictions = [...new Set(contradictions)].sort();
-
-  /* ── Score (0–100 advisory exposure gauge) ── */
-  let score = 0;
-  for (const c of finalClusters) {
-    const baseWeight =
-      c.confidence === "high" ? 22 : c.confidence === "medium" ? 12 : 4;
-    const identityMult = strongIdentityType(c.signalType) ? 1.3 : 1.0;
-    const contradPenalty = (c.contradictions?.length ?? 0) > 0 ? 4 : 0;
-    score += baseWeight * identityMult - contradPenalty;
-  }
-  score = clamp(Math.round(score), 0, 100);
+  const uniqueContradictions = [...new Set(contradictions.map((c) => c.description))].sort();
+  const typedContradictions = contradictions.filter(
+    (c, i, all) => all.findIndex((x) => x.description === c.description) === i,
+  );
 
   const overallRisk = mapOverallRisk(finalClusters, uniqueContradictions);
 
   const verdict = buildVerdict({
     overallRisk,
     clusters: finalClusters,
-    contradictionStrings: uniqueContradictions,
-    evidenceValidation: structured?.evidenceValidation,
+    contradictions: typedContradictions,
   });
 
   return {
@@ -1255,7 +1233,6 @@ function computeInner(
         b.independentSources - a.independentSources ||
         a.key.localeCompare(b.key),
     ),
-    score,
     overallRisk,
     contradictions: uniqueContradictions,
     warnings: [...new Set(warnings)].sort(),
@@ -1359,7 +1336,7 @@ function normalizeClaimValue(signalType: SignalType, claim: string): string {
  * ──────────────────────────────────────────────────────────────────────── */
 
 function emptyCorroboration(): CorroborationResult {
-  return { clusters: [], score: 0, overallRisk: "low", contradictions: [], warnings: [], verdict: emptyVerdict() };
+  return { clusters: [], overallRisk: "low", contradictions: [], warnings: [], verdict: emptyVerdict() };
 }
 
 /**
@@ -1409,13 +1386,13 @@ export function renderCorroborationBlock(result: CorroborationResult): string {
   lines.push(`## Cross-Signal Corroboration`);
   lines.push("");
   lines.push(
-    `*Deterministic fusion pass (no LLM) — clusters independent signals that assert the same entity, counts corroborating sources across Reddit evidence, the web sweep, the GitHub pass, the Twitter pass, and regex identifiers, and emits calibrated confidence. ${result.clusters.length} cluster(s), ${result.contradictions.length} contradiction(s). Overall corroborated risk: ${RISK_BADGE[result.overallRisk]}. Exposure score: ${result.score}/100.*`,
+    `*Deterministic fusion pass (no LLM) — clusters independent signals that assert the same entity, counts corroborating sources across Reddit evidence, the web sweep, the GitHub pass, the Twitter pass, and regex identifiers, and emits calibrated confidence. ${result.clusters.length} cluster(s), ${result.contradictions.length} contradiction(s). Overall corroborated risk: ${RISK_BADGE[result.overallRisk]}.*`,
   );
   lines.push("");
 
   const v = result.verdict;
   lines.push(
-    `**Verdict** — exposure severity: **${v.exposureSeverity}** · attribution confidence: **${v.attributionConfidence}** · evidence quality: **${v.evidenceQuality}**`,
+    `**Verdict** — exposure severity: **${v.exposureSeverity}** · attribution confidence: **${v.attributionConfidence}**`,
   );
   lines.push("");
 

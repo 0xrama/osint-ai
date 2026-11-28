@@ -156,7 +156,6 @@ describe("web-sweep drift-aware clustering (rankHandles)", () => {
 		expect(r.platforms.sort()).toEqual(["github", "x"]);
 		expect(r.variants).toContain("fixtureveil");
 		expect(r.variants).toContain("fixtureve1l");
-		expect(r.driftVariants).toBeDefined();
 	});
 
 	test("identical spelling across platforms still clusters (no drift needed)", () => {

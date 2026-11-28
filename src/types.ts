@@ -32,5 +32,4 @@ export interface FilteredItem {
 	permalink?: string;
 	url?: string;
 	source?: string;
-	filter_reason?: string;
 }

@@ -27,9 +27,8 @@ const BOT_NAMES = new Set([
 export function heuristicFilter(
 	posts: RedditPost[],
 	comments: RedditComment[],
-): { kept: FilteredItem[]; filtered: FilteredItem[] } {
+): FilteredItem[] {
 	const kept: FilteredItem[] = [];
-	const filtered: FilteredItem[] = [];
 
 	const toFilteredItem = (
 		item: RedditPost | RedditComment,
@@ -50,55 +49,46 @@ export function heuristicFilter(
 		source: item.source,
 	});
 
-	const shouldFilter = (item: FilteredItem): string | null => {
+	const shouldFilter = (item: FilteredItem): boolean => {
 		const text = item.body?.trim() ?? "";
 		const title = item.title?.trim() ?? "";
 
 		// Bot accounts
-		if (item.author && BOT_NAMES.has(item.author.toLowerCase())) return "bot_author";
+		if (item.author && BOT_NAMES.has(item.author.toLowerCase())) return true;
 
 		// Empty or placeholder text
-		if (!text && !title) return "empty";
-		if (text === "[deleted]" && !title) return "deleted_no_content";
-		if (text === "[removed]" && !title) return "removed_no_content";
+		if (!text && !title) return true;
+		if (text === "[deleted]" && !title) return true;
+		if (text === "[removed]" && !title) return true;
 
 		// Very short comments (≤3 chars) with no title signal
-		if (item.type === "comment" && text.length <= 3 && !title) return "too_short";
+		if (item.type === "comment" && text.length <= 3 && !title) return true;
 
 		// Pure URL comments (no surrounding context)
-		if (item.type === "comment" && URL_ONLY_RE.test(text)) return "url_only";
+		if (item.type === "comment" && URL_ONLY_RE.test(text)) return true;
 
 		// Single-word filler responses
 		const singleWordFillers = ["yes", "no", "lol", "lmao", "ok", "true", "same", "this", "thanks", "agreed", "exactly", "indeed", "wow", "damn", "nice", "cool"];
-		if (item.type === "comment" && singleWordFillers.includes(text.toLowerCase())) return "filler";
+		if (item.type === "comment" && singleWordFillers.includes(text.toLowerCase())) return true;
 
-		return null;
+		return false;
 	};
 
+	// Dropped items are discarded rather than projected: nothing consumed the
+	// rejected list, and building it cost a FilteredItem allocation per dropped
+	// item plus a reason string nobody read.
 	for (const p of posts) {
 		const item = toFilteredItem(p, "post");
-		const reason = shouldFilter(item);
-		if (reason) {
-			item.filter_reason = reason;
-			filtered.push(item);
-		} else {
-			kept.push(item);
-		}
+		if (!shouldFilter(item)) kept.push(item);
 	}
 
 	for (const c of comments) {
 		const item = toFilteredItem(c, "comment");
-		const reason = shouldFilter(item);
-		if (reason) {
-			item.filter_reason = reason;
-			filtered.push(item);
-		} else {
-			kept.push(item);
-		}
+		if (!shouldFilter(item)) kept.push(item);
 	}
 
 	// Sort kept items chronologically (newest first)
 	kept.sort((a, b) => b.created_utc - a.created_utc);
 
-	return { kept, filtered };
+	return kept;
 }

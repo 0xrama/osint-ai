@@ -72,14 +72,10 @@ export interface BridgeEvidenceEntry {
 export interface CandidateProfile {
   url: string;
   title: string;
-  /** Why this page was selected (where it came from). */
-  reason: string;
   /** True if scraping succeeded. */
   scraped: boolean;
   /** The page owner handle parsed from the URL (e.g. fixturenew for github.com/fixturenew). */
   ownerHandle?: string;
-  /** Snippets from the page text where a known handle appears (bridge evidence). */
-  usernameMentions?: string[];
   /** "search" = found in a search result; "chase" = followed from a scraped page's links. */
   origin?: "search" | "chase";
 }
@@ -332,8 +328,7 @@ function detectBridgesOnPage(
 /**
  * Merge a page's detected entries into the evidence map — deduped by page +
  * target + kind, so re-checking a page with a grown known-handle set never
- * duplicates an edge — and mirror token-mention snippets into the candidate's
- * `usernameMentions` (capped at 4). Returns the entries actually added.
+ * duplicates an edge. Returns the entries actually added.
  */
 function mergeBridgeEvidence(
   bridgeEvidence: Map<string, BridgeEvidenceEntry[]>,
@@ -350,10 +345,6 @@ function mergeBridgeEvidence(
     added.push(e);
   }
   bridgeEvidence.set(key, existing);
-  const tokenSnippets = added.filter((e) => !e.kind).map((e) => e.snippet);
-  if (tokenSnippets.length > 0) {
-    c.usernameMentions = [...(c.usernameMentions ?? []), ...tokenSnippets].slice(0, 4);
-  }
   return added;
 }
 
@@ -768,7 +759,6 @@ export async function runDeterministicWebSweep(
           candidateMap.set(norm, {
             url: norm,
             title: r.title,
-            reason: `mentions "${seed}" (search)`,
             scraped: false,
             origin: "search",
           });
@@ -815,7 +805,6 @@ export async function runDeterministicWebSweep(
           chaseQueue.push({
             url: u,
             title: "(followed from page links)",
-            reason: `linked from ${c.url}`,
             scraped: false,
             origin: "chase",
           });
@@ -1076,10 +1065,6 @@ export interface RankedHandle {
    * plus digit/letter drift merged in from sibling clusters: fixtureveil /
    * fixtureve1l) */
   variants: string[];
-  /** digit/letter drift spellings merged into this cluster from other
-   * separator-normalized buckets (empty when none were merged) — the sweep's
-   * round-2 seeding uses these as query seeds. */
-  driftVariants?: string[];
   platforms: string[];
   urls: string[];
   /** number of distinct platforms this handle string appears on */
@@ -1179,8 +1164,6 @@ export function rankHandles(
         if (!primary.ranked.variants.includes(v)) primary.ranked.variants.push(v);
         // Record the merged spelling as a drift variant (it survived the
         // separator-normalized split, so it IS a drift spelling of the primary).
-        if (!primary.ranked.driftVariants) primary.ranked.driftVariants = [];
-        if (!primary.ranked.driftVariants.includes(v)) primary.ranked.driftVariants.push(v);
       }
       // rawKeys must carry the drift spellings so bridgeEvidence (keyed by
       // raw lowercase handle) attaches to the MERGED cluster, not the ghost.

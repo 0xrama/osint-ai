@@ -553,7 +553,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 		}
 		try {
 			status(`🕰️ Wayback archive pass over top handle(s)...`);
-			archivePass = await runArchivePass(probeSeeds, { subjectCreatedUtc }, (msg) => { status(msg); log(msg); });
+			archivePass = await runArchivePass(probeSeeds, {}, (msg) => { status(msg); log(msg); });
 			if (archivePass.snapshots.length > 0) {
 				log(`[archive] ${archivePass.snapshots.length} archived profile URL(s) found.`);
 				const ctx = renderArchiveContextForPrompt(archivePass, subjectCreatedUtc);
@@ -785,7 +785,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 				overallRisk: maxRisk(structured.overallRisk, corroboration.overallRisk),
 			};
 		}
-		log(`[corroboration] ${corroboration.clusters.length} cluster(s), risk=${corroboration.overallRisk}, score=${corroboration.score}, ${corroboration.contradictions.length} contradiction(s). Verdict: exposure=${corroboration.verdict.exposureSeverity}, attribution=${corroboration.verdict.attributionConfidence}, evidence-quality=${corroboration.verdict.evidenceQuality}.`);
+		log(`[corroboration] ${corroboration.clusters.length} cluster(s), risk=${corroboration.overallRisk}, ${corroboration.contradictions.length} contradiction(s). Verdict: exposure=${corroboration.verdict.exposureSeverity}, attribution=${corroboration.verdict.attributionConfidence}.`);
 	} catch (err: any) {
 		log(`[corroboration] Failed (continuing without corroboration layer): ${err?.message ?? err}`);
 	}
