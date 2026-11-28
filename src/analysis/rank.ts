@@ -43,9 +43,11 @@ export const MIN_SIGNAL_SCORE = 14;
 /**
  * Default per-domain item cap. Deliberately aligned with
  * MAX_ITEMS_PER_AGENT_CHUNK (180) in deep-analysis.ts: a value larger than the
- * chunk size would force a 180+rest split on every full bucket, resurrecting
- * the multi-chunk + consolidation-call amplification this module exists to
- * kill. Override with DEEP_MAX_ITEMS_PER_DOMAIN.
+ * chunk size would force a 180+rest split on every full bucket, which costs an
+ * extra sub-agent cold start per chunk plus a consolidation call — the LLM-cost
+ * amplification this cap exists to prevent. deep-analysis.test.ts asserts the
+ * cap and the prompt-character budget agree. Override with
+ * DEEP_MAX_ITEMS_PER_DOMAIN.
  */
 export const DEFAULT_MAX_ITEMS_PER_DOMAIN = 180;
 

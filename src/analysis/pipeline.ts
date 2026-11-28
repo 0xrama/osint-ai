@@ -362,6 +362,9 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	let altLeadHandles: string[] = [];
 	// Deterministic age estimates (post-synthesis degree-timeline arithmetic).
 	let ageEstimates: AgeEstimate[] = [];
+	// Deterministic GitHub + Twitter identity passes.
+	let gitHub: GitHubPassResult | undefined;
+	let twitter: TwitterPassResult | undefined;
 	// Deterministic existence probes + Wayback archive pass (web-gated).
 	let existenceProbes: ExistenceProbeResult | undefined;
 	let archivePass: ArchivePassResult | undefined;
@@ -375,108 +378,137 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	// re-discovering them non-deterministically. The sweep is LLM-free
 	// (search+scrape+regex), so it adds little latency.
 	let webSweep: WebSweepResult | undefined;
-	let webContextText = "";
-	let webSweepContextText = "";
 	if (web && sweepCapable()) {
 		status(`🔎 Deterministic web sweep for u/${username}...`);
 		log(`\n🔎 Deterministic web sweep for u/${username}`);
 		try {
 			webSweep = await runDeterministicWebSweep(username, (msg) => { status(msg); log(msg); });
-			webSweepContextText = renderWebContextForPrompt(webSweep);
-			webContextText = webSweepContextText;
-			if (webContextText) {
-				log(`[web-sweep] Injecting ${webSweep.identifiers.emails.length} email(s), ${webSweep.identifiers.socialHandles.length} handle(s), ${Object.keys(webSweep.bridgeEvidence ?? {}).length} bridge lead(s) into analysis as ground truth.`);
+			if (webSweep) {
+				log(`[web-sweep] ${webSweep.identifiers.emails.length} email(s), ${webSweep.identifiers.socialHandles.length} handle(s), ${Object.keys(webSweep.bridgeEvidence ?? {}).length} bridge lead(s) captured as ground truth.`);
 			}
 		} catch (err: any) {
 			log(`[web-sweep] Failed (continuing without ground-truth leads): ${err?.message ?? err}`);
 		}
 	}
 
-	// ── Deterministic GitHub pass (runs on the sweep's ranked handles) ──
-	// The GitHub REST API yields what no scraper reliably gets: real-name
-	// fields and git commit-author name+email pairs. Depends only on the
-	// audited username + sweep output, NOT on Firecrawl — runs even if the
-	// Firecrawl path above failed, as long as --web is set.
-	let gitHub: GitHubPassResult | undefined;
-	if (web) {
+	// The corpus download depends on NOTHING in the web phase (username + years
+	// + dataDir only), so it starts here and is awaited where the analysis
+	// needs it. Serializing it after every web pass put a 10s-to-minutes
+	// download on the critical path for no reason.
+	const localPromise = ensureLocalData(username, years, dataDir, log).catch((err: any) => {
+		log(`[download] Failed (will fall back to the live agent): ${err?.message ?? err}`);
+		return null;
+	});
+
+	/** Handles the deterministic passes should probe: bridge owners (the CURRENT
+	 * identity) first, then every non-single-platform cluster handle. */
+	const topTierHandles = (): string[] => [...new Set([
+		...(webSweep?.bridgeOwnerHandles ?? []),
+		...rankHandles(
+			webSweep?.identifiers.socialHandles ?? [],
+			username,
+			webSweep?.bridgeEvidence,
+		).filter((r) => r.tier !== "single platform").map((r) => r.handle),
+	])];
+
+	/** GitHub REST pass. Depends only on the audited username + sweep output,
+	 *  NOT on Firecrawl — runs even if the sweep failed. */
+	const githubPhase = async (): Promise<string> => {
+		if (!web) return "";
 		try {
-			const ranked = rankHandles(
-				webSweep?.identifiers.socialHandles ?? [],
-				username,
-				webSweep?.bridgeEvidence,
-			);
 			// Bridge owner handles (the CURRENT identity from stale cross-references,
 			// e.g. fixturenew when the audited user is fixtureveil) are the highest-priority
 			// GitHub probes — their profile may expose real name, email, and linked
 			// Twitter pointing back to the audited username.
-			const seeds = [
-				username,
-				...(webSweep?.bridgeOwnerHandles ?? []),
-				...ranked.filter((r) => r.tier !== "single platform").map((r) => r.handle),
-			];
+			const seeds = [username, ...topTierHandles()];
 			status(`🐙 GitHub identity pass over ${seeds.length} handle(s)...`);
 			gitHub = await runGitHubPass(seeds, {}, (msg) => { status(msg); log(msg); });
-			const ghCtx = renderGitHubContextForPrompt(gitHub, username);
-			if (ghCtx) {
-				webContextText = `${webContextText}${ghCtx}`;
-				log(`[github-pass] Injecting ${gitHub.identities.length} GitHub identit(ies) into analysis as ground truth.`);
-			}
+			const ctx = renderGitHubContextForPrompt(gitHub, username);
+			if (ctx) log(`[github-pass] Injecting ${gitHub.identities.length} GitHub identit(ies) into analysis as ground truth.`);
+			return ctx;
 		} catch (err: any) {
 			log(`[github-pass] Failed (continuing without GitHub leads): ${err?.message ?? err}`);
+			return "";
 		}
-	}
+	};
 
-	// ── Deterministic Twitter pass (opt-in --twitter; independent of Firecrawl) ──
-	// Runs when --twitter is set AND the operator's twitter-cli reports an
-	// authenticated session (status --json → ok:true). Reads profile fields,
-	// follow-graph alt-account candidates, and their websites via the burner
-	// account — read-only by construction. Seeded with the same ranked handles
-	// as the GitHub pass (plus the audited username), so the deepest probes
-	// converge on the bridge-owner (current identity) handles.
-	let twitter: TwitterPassResult | undefined;
-	if (useTwitter) {
+	/** Opt-in twitter-cli pass. Read-only by construction (the CLI wrapper
+	 *  rejects every mutating subcommand). */
+	const twitterPhase = async (): Promise<string> => {
+		if (!useTwitter) return "";
 		try {
 			status(`🐦 Checking twitter-cli availability...`);
-			const available = await twitterAvailable();
-			if (!available) {
+			if (!(await twitterAvailable())) {
 				log(`[twitter-pass] twitter-cli unavailable or unauthenticated — skipping. Install it (uv tool install twitter-cli) and log in with the burner account (TWITTER_AUTH_TOKEN/TWITTER_CT0 env vars or browser cookies).`);
-			} else {
-				const twSeeds = [
-					username,
-					...(webSweep?.bridgeOwnerHandles ?? []),
-					...rankHandles(
-						webSweep?.identifiers.socialHandles ?? [],
-						username,
-						webSweep?.bridgeEvidence,
-					).filter((r) => r.tier !== "single platform").map((r) => r.handle),
-				];
-				status(`🐦 Twitter identity pass over ${twSeeds.length} handle(s)...`);
-				twitter = await runTwitterPass(
-					twSeeds,
-					{
-						subjectCreatedISO: webSweep?.redditProfile?.createdUtc
-							? new Date(webSweep.redditProfile.createdUtc * 1000).toISOString()
-							: undefined,
-					},
-					(msg) => { status(msg); log(msg); },
-				);
-				const twCtx = renderTwitterContextForPrompt(twitter);
-				if (twCtx) {
-					webContextText = `${webContextText}${twCtx}`;
-					log(`[twitter-pass] Injecting ${twitter.results.filter((r) => r.profile).length} profile(s) + ${twitter.results.reduce((n, r) => n + r.altCandidates.length, 0)} alt candidate(s) into analysis as ground truth.`);
-				}
+				return "";
 			}
+			const twSeeds = [username, ...topTierHandles()];
+			status(`🐦 Twitter identity pass over ${twSeeds.length} handle(s)...`);
+			twitter = await runTwitterPass(
+				twSeeds,
+				{
+					subjectCreatedISO: webSweep?.redditProfile?.createdUtc
+						? new Date(webSweep.redditProfile.createdUtc * 1000).toISOString()
+						: undefined,
+				},
+				(msg) => { status(msg); log(msg); },
+			);
+			const ctx = renderTwitterContextForPrompt(twitter);
+			if (ctx) log(`[twitter-pass] Injecting ${twitter.results.filter((r) => r.profile).length} profile(s) + ${twitter.results.reduce((n, r) => n + r.altCandidates.length, 0)} alt candidate(s) into analysis as ground truth.`);
+			return ctx;
 		} catch (err: any) {
 			log(`[twitter-pass] Failed (continuing without Twitter leads): ${err?.message ?? err}`);
+			return "";
 		}
-	}
+	};
 
-	// ── Alt-lead loop closure ──
-	// The Twitter pass's alt-account candidates (0xfixture in fixturenew's following
-	// list) are the next hop in the alias graph. Feed them back through the two
-	// deterministic passes so the chase doesn't stop at "promising lead" and
-	// rely on the LLM to pick it up. Also re-inject any newly found leads into
-	// the synthesis/live-agent context.
+	/** Existence probes + Wayback archive pass. Both are LEADS (existence ≠ same
+	 *  person), injected as context and rendered as report blocks. */
+	const probePhase = async (): Promise<{ probes: string; archive: string }> => {
+		if (!web) return { probes: "", archive: "" };
+		const probeSeeds = topTierHandles();
+		const subjectCreatedUtc = webSweep?.redditProfile?.createdUtc;
+		let probes = "";
+		let archive = "";
+		try {
+			status(`📡 Username existence probes over ${Math.min(3, probeSeeds.length)} handle(s)...`);
+			existenceProbes = await runExistenceProbes(probeSeeds, {}, (msg) => { status(msg); log(msg); });
+			const hits = existenceProbes.probes.filter((p) => p.outcome === "exists").length;
+			if (hits > 0) log(`[probes] ${hits} profile(s) exist for probed handles.`);
+			probes = renderExistenceProbeContextForPrompt(existenceProbes) ?? "";
+		} catch (err: any) {
+			log(`[probes] Existence probes failed (continuing): ${err?.message ?? err}`);
+		}
+		try {
+			status(`🕰️ Wayback archive pass over top handle(s)...`);
+			archivePass = await runArchivePass(probeSeeds, {}, (msg) => { status(msg); log(msg); });
+			if (archivePass.snapshots.length > 0) {
+				log(`[archive] ${archivePass.snapshots.length} archived profile URL(s) found.`);
+				archive = renderArchiveContextForPrompt(archivePass, subjectCreatedUtc) ?? "";
+			}
+		} catch (err: any) {
+			log(`[archive] Archive pass failed (continuing): ${err?.message ?? err}`);
+		}
+		return { probes, archive };
+	};
+
+	// ── The four sweep-dependent passes run CONCURRENTLY ──
+	// They have no dependency on each other (Twitter's alt-lead closure below is
+	// the one sequential step, and it runs after). Serializing them stacked
+	// 30–90s of independent network work that had no ordering requirement.
+	// Context blocks are collected here and joined in a FIXED order so the
+	// prompt is byte-identical regardless of completion order.
+	const [ghCtxText, twCtxText, probeCtx] = await Promise.all([
+		githubPhase(),
+		twitterPhase(),
+		probePhase(),
+	]);
+
+	// ── Alt-lead loop closure (opt-in, needs Twitter results) ──
+	// The Twitter pass's alt-account candidates (0xfixture in fixturenew's
+	// following list) are the next hop in the alias graph. Feed them back
+	// through the deterministic passes so the chase doesn't stop at "promising
+	// lead" and rely on the LLM to pick it up.
 	if (twitter && twitter.results.length > 0) {
 		altLeadHandles = [...new Set(
 			twitter.results.flatMap((r) => r.altCandidates.map((a) => a.profile.screenName)),
@@ -490,11 +522,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 				const extraGh = await runGitHubPass(altLeadHandles, {}, (msg) => { status(msg); log(msg); });
 				if (extraGh.identities.length > 0) {
 					gitHub = mergeGitHubPass(gitHub, extraGh);
-					const ghCtx = renderGitHubContextForPrompt(extraGh, username);
-					if (ghCtx) {
-						webContextText = `${webContextText}${ghCtx}`;
-						log(`[loop] GitHub pass over alt leads found ${extraGh.identities.length} identit(ies).`);
-					}
+					log(`[loop] GitHub pass over alt leads found ${extraGh.identities.length} identit(ies).`);
 				}
 			} catch (err: any) {
 				log(`[loop] Alt-lead GitHub pass failed (continuing): ${err?.message ?? err}`);
@@ -511,56 +539,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 						log(`[loop] Alt-lead web sweep failed for ${lead} (continuing): ${err?.message ?? err}`);
 					}
 				}
-				const mergedSweepCtx = webSweep ? renderWebContextForPrompt(webSweep) : "";
-				if (mergedSweepCtx) {
-					// Replace the original sweep context block with the merged one so
-					// the agent sees the expanded graph (rather than appending dupes).
-					webContextText = webContextText.replace(webSweepContextText, mergedSweepCtx);
-					if (!webContextText.includes(mergedSweepCtx)) {
-						webContextText = `${webContextText}${mergedSweepCtx}`;
-					}
-					webSweepContextText = mergedSweepCtx;
-				}
 			}
-		}
-	}
-
-	// ── Deterministic existence probes + Wayback archive pass (web-gated) ──
-	// Profile-existence probes catch platforms search engines never index;
-	// the CDX archive pass catches pre-rename/defunct profiles (snapshots that
-	// predate the subject's cake day). Both are LEADS — existence ≠ same
-	// person — injected as context and rendered as report blocks. Seeded with
-	// the sweep's top-tier handles (bridge owners first), capped internally.
-	if (web) {
-		const probeSeeds = [...new Set([
-			...(webSweep?.bridgeOwnerHandles ?? []),
-			...rankHandles(
-				webSweep?.identifiers.socialHandles ?? [],
-				username,
-				webSweep?.bridgeEvidence,
-			).filter((r) => r.tier !== "single platform").map((r) => r.handle),
-		])];
-		const subjectCreatedUtc = webSweep?.redditProfile?.createdUtc;
-		try {
-			status(`📡 Username existence probes over ${Math.min(3, probeSeeds.length)} handle(s)...`);
-			existenceProbes = await runExistenceProbes(probeSeeds, {}, (msg) => { status(msg); log(msg); });
-			const hits = existenceProbes.probes.filter((p) => p.outcome === "exists").length;
-			if (hits > 0) log(`[probes] ${hits} profile(s) exist for probed handles.`);
-			const ctx = renderExistenceProbeContextForPrompt(existenceProbes);
-			if (ctx) webContextText = `${webContextText}${ctx}`;
-		} catch (err: any) {
-			log(`[probes] Existence probes failed (continuing): ${err?.message ?? err}`);
-		}
-		try {
-			status(`🕰️ Wayback archive pass over top handle(s)...`);
-			archivePass = await runArchivePass(probeSeeds, {}, (msg) => { status(msg); log(msg); });
-			if (archivePass.snapshots.length > 0) {
-				log(`[archive] ${archivePass.snapshots.length} archived profile URL(s) found.`);
-				const ctx = renderArchiveContextForPrompt(archivePass, subjectCreatedUtc);
-				if (ctx) webContextText = `${webContextText}${ctx}`;
-			}
-		} catch (err: any) {
-			log(`[archive] Archive pass failed (continuing): ${err?.message ?? err}`);
 		}
 	}
 
@@ -568,16 +547,28 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	// Built from the deterministic passes only (no corpus yet): the synthesis
 	// agent learns which handles fuse into the SUBJECT person and which are
 	// provably separate (namesakes) before it writes Identity Resolution.
+	let graphCtxText = "";
 	try {
 		const preGraph = buildIdentityGraph({ username, webSweep, gitHub, twitter });
-		const ctx = renderIdentityGraphContextForPrompt(preGraph, username);
-		if (ctx) {
-			webContextText = `${webContextText}${ctx}`;
+		graphCtxText = renderIdentityGraphContextForPrompt(preGraph, username) ?? "";
+		if (graphCtxText) {
 			log(`[graph] Pre-synthesis identity graph: ${preGraph.persons.length} person entit(ies) injected as ground truth.`);
 		}
 	} catch (err: any) {
 		log(`[graph] Pre-synthesis identity graph failed (continuing): ${err?.message ?? err}`);
 	}
+
+	// Ground-truth context for the synthesis agent, in a FIXED order (sweep →
+	// GitHub → Twitter → probes → archive → graph): the passes above now finish
+	// concurrently, so the join order here is what keeps the prompt stable.
+	let webContextText = [
+		webSweep ? renderWebContextForPrompt(webSweep) : "",
+		ghCtxText,
+		twCtxText,
+		probeCtx.probes,
+		probeCtx.archive,
+		graphCtxText,
+	].filter(Boolean).join("\n");
 
 	// ── Sub-agent ground-truth injection ──
 	// Compact digest of the deterministic leads (bridge owners, clusters,
@@ -595,7 +586,7 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	}
 
 	status(`Preparing deep scan for u/${username}...`);
-	const local = await ensureLocalData(username, years, dataDir, log);
+	const local = await localPromise;
 
 	// ── Deterministic posting-time timezone estimate (needs the corpus) ──
 	// Sleep-window fit over created_utc: the UTC offset whose local 01:00–07:00

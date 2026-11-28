@@ -30,6 +30,7 @@ import { resolveModel } from "../config/models.ts";
 import type { Candidate, FilteredItem } from "../types.ts";
 import { formatObjectiveContext } from "../prompts.ts";
 import { heuristicFilter } from "./filter.ts";
+import { ioConcurrency, mapPool } from "./concurrency.ts";
 import { extractDirectIdentifiers, renderDirectIdentifiersBlock, renderModelMentionedBlock } from "./extract.ts";
 import { extractStructuredFindings, renderStructuredFindings, buildCorpusManifest, validateStructuredFindings, type StructuredFindings } from "./findings.ts";
 import type { DirectIdentifiers } from "./extract.ts";
@@ -688,8 +689,24 @@ You MUST proactively use web tools to look for the subject's other online identi
 
 // ── Data categorization ────────────────────────────────────────────────────
 
-const MAX_ITEMS_PER_AGENT_CHUNK = 180;
-const MAX_PROMPT_CHARS = 90_000;
+/**
+ * Chunking budget for the domain sub-agent prompts.
+ *
+ * A split costs an extra sub-agent cold start per chunk PLUS a consolidation
+ * call, so the budget must hold a full bucket of ordinary items. `rank.ts` caps
+ * each bucket at the same 180 items for exactly this reason, and
+ * `chunk-budget.test.ts` pins the arithmetic:
+ *
+ *   180 items x ~640 chars (180 overhead + 400 body + 60 title)  ≈ 115k chars
+ *   180 items x ~840 chars (600-char bodies)                     ≈ 151k chars
+ *
+ * 180k chars (~45k tokens) holds both with headroom. Items beyond that — a
+ * bucket where nearly every item is a 1000+ char essay — still split, which is
+ * the safety net doing its job rather than a mis-calibration. The old 90k
+ * budget implied 500 chars per item and split median buckets on every audit.
+ */
+export const MAX_ITEMS_PER_AGENT_CHUNK = 180;
+export const MAX_PROMPT_CHARS = 180_000;
 const MAX_CHARS_PER_ITEM = 1_200;
 const MAX_REPORTS_PER_CONSOLIDATION = 6;
 
@@ -771,7 +788,7 @@ function itemIdentity(item: FilteredItem): string {
   return `${item.type}:${item.id}`;
 }
 
-function estimateItemChars(item: FilteredItem): number {
+export function estimateItemChars(item: FilteredItem): number {
   return (
     180 +
     Math.min(MAX_CHARS_PER_ITEM, (item.body ?? "").length) +
@@ -1000,12 +1017,12 @@ async function runDomainAgent(
   onProgress?.(
     `  ${domain.icon} ${domain.label}: ${items.length} items split into ${chunks.length} chunk(s)`,
   );
-  const chunkResults: SubAgentResult[] = [];
-  for (let i = 0; i < chunks.length; i++) {
-    chunkResults.push(
-      await runSubAgent(domain, chunks[i], onProgress, i + 1, chunks.length, leadsText),
-    );
-  }
+  // Chunks within a domain are independent reads of disjoint item sets, so
+  // they run concurrently (bounded — the providers are the bottleneck, and a
+  // CLI provider cold-starting six processes at once is worse than two).
+  const chunkResults = await mapPool(chunks, ioConcurrency(2), (chunk, i) =>
+    runSubAgent(domain, chunk, onProgress, i + 1, chunks.length, leadsText),
+  );
 
   if (chunkResults.length === 1) return chunkResults[0];
 

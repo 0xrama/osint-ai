@@ -14,6 +14,8 @@
  *   This lets the LLM detect sarcasm, irony, memes, and roleplay.
  */
 
+import { ioConcurrency, mapPool } from "../analysis/concurrency.ts";
+
 const ARCTIC_SHIFT = "https://arctic-shift.photon-reddit.com/api";
 const PULLPUSH = "https://api.pullpush.io/reddit/search";
 const REDDIT_JSON = "https://www.reddit.com";
@@ -861,31 +863,17 @@ export async function enrichWithThreadContext(
 		}
 	}
 
-	// Fetch thread contexts with very conservative concurrency
+	// Fetch thread contexts through the shared pool. The old shape was 2-at-a-
+	// time followed by a 2-3s sleep between every pair — 100 items spent ~125s
+	// doing nothing. Four in flight with a short per-item pace keeps the request
+	// rate gentle (~4-6/s) while removing the idle time.
 	const contexts = new Map<string, ThreadContext | null>();
-	const concurrency = 2; // be gentle to old.reddit.com
-	const chunks: typeof priorityItems[] = [];
-
-	for (let i = 0; i < priorityItems.length; i += concurrency) {
-		chunks.push(priorityItems.slice(i, i + concurrency));
-	}
-
-	for (const chunk of chunks) {
-		const results = await Promise.all(
-			chunk.map(async (pi) => {
-				const ctx = await fetchThreadContext(pi.permalink, pi.subreddit, pi.link_id);
-				return { id: pi.item.id, ctx };
-			}),
-		);
-		for (const r of results) {
-			contexts.set(r.id, r.ctx);
-		}
-
-		// Generous delay between batches
-		if (chunks.indexOf(chunk) < chunks.length - 1) {
-			await new Promise((r) => setTimeout(r, 2000 + Math.random() * 1000));
-		}
-	}
+	await mapPool(priorityItems, ioConcurrency(4), async (pi) => {
+		const ctx = await fetchThreadContext(pi.permalink, pi.subreddit, pi.link_id).catch(() => null);
+		contexts.set(pi.item.id, ctx);
+		await new Promise((r) => setTimeout(r, 300));
+		return null;
+	});
 
 	// Build contextualized items
 	const contextualizedPosts: ContextualizedPost[] = result.posts.map((p) => ({
