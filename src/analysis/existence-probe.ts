@@ -26,8 +26,12 @@
  *
  * All I/O goes through a single DI seam (`opts.deps.fetchText`); tests inject
  * fakes and never touch the network. Per-probe errors are swallowed →
- * "unknown": one flaky site must never abort the pass.
+ * "unknown": one flaky site must never abort the pass. A scan-level abort is
+ * the ONE exception: it is rethrown so the pipeline stops instead of probing
+ * the rest of the table against a dead budget.
  */
+
+import { activeRunControl, combineSignals, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
 
 export type ProbeOutcome = "exists" | "absent" | "unknown";
 
@@ -126,13 +130,17 @@ const BODY_READ_LIMIT = 4096;
  *  8s hard timeout, ~4KB body cap. Never throws — network failure returns
  *  status 0, which classifies as unknown upstream. */
 async function defaultFetchText(url: string): Promise<{ status: number; body: string }> {
+  // One probe = one outbound request against the scan budget.
+  const runControl = activeRunControl();
+  runControl?.acquireOutbound(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const combined = combineSignals(controller.signal, runControl?.signal);
   try {
     const res = await fetch(url, {
       headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml" },
       redirect: "manual",
-      signal: controller.signal,
+      signal: combined.signal,
     });
     let body = "";
     if (res.body) {
@@ -151,9 +159,11 @@ async function defaultFetchText(url: string): Promise<{ status: number; body: st
       body = await res.text();
     }
     return { status: res.status, body: body.slice(0, BODY_READ_LIMIT) };
-  } catch {
+  } catch (err) {
+    throwIfScanAborted(err);
     return { status: 0, body: "" };
   } finally {
+    combined.dispose();
     clearTimeout(timer);
   }
 }
@@ -224,7 +234,10 @@ export async function runExistenceProbes(
           outcome: classify(status, body, target),
           httpStatus: status,
         };
-      } catch {
+      } catch (err) {
+        // Only a scan abort escapes the pass; every other failure is a safe
+        // "unknown" for this one probe.
+        if (err instanceof ScanAbortedError) throw err;
         probes[i] = { platform: target.platform, handle, url, outcome: "unknown", httpStatus: 0 };
       }
     }

@@ -15,6 +15,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { activeRunControl, ScanAbortedError } from "../run-control.ts";
 import type {
   AgentStepParams,
   AgentStepResult,
@@ -60,10 +61,27 @@ export interface CliRunOptions {
   enoentHint: string;
 }
 
-/** Run a CLI binary once; resolve with stdout, reject on timeout/ENOENT/non-zero exit. */
+/** Run a CLI binary once; resolve with stdout, reject on timeout/ENOENT/non-zero exit.
+ *
+ * Also the scan-LLM-budget seam: each invocation acquires one LLM-call slot
+ * from the active scan's RunControl (a CLI call IS one LLM invocation), and
+ * a scan abort SIGKILLs the child immediately instead of letting it run to
+ * its own timeout. */
 export function runCli(opts: CliRunOptions): Promise<string> {
+  const runControl = activeRunControl();
+  runControl?.acquireLlm(`${opts.label} invocation`);
   return new Promise<string>((resolve, reject) => {
     const child = spawn(opts.bin, opts.args, { stdio: ["pipe", "pipe", "pipe"] });
+
+    let scanAborted = false;
+    const onScanAbort = () => {
+      scanAborted = true;
+      child.kill("SIGKILL");
+    };
+    if (runControl) {
+      if (runControl.signal.aborted) onScanAbort();
+      else runControl.signal.addEventListener("abort", onScanAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       child.kill();
@@ -76,8 +94,13 @@ export function runCli(opts: CliRunOptions): Promise<string> {
     child.stdout.on("data", (b: Buffer) => { stdout += b.toString("utf8"); });
     child.stderr.on("data", (b: Buffer) => { stderr += b.toString("utf8"); });
 
+    const detach = () => {
+      if (runControl) runControl.signal.removeEventListener("abort", onScanAbort);
+    };
+
     child.on("error", (err: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      detach();
       if (err.code === "ENOENT") {
         reject(new Error(`${opts.label} provider: '${opts.bin}' not found in PATH. ${opts.enoentHint}`));
       } else {
@@ -87,6 +110,11 @@ export function runCli(opts: CliRunOptions): Promise<string> {
 
     child.on("close", (code) => {
       clearTimeout(timer);
+      detach();
+      if (scanAborted) {
+        reject(new ScanAbortedError(runControl?.abortReason ?? "cancelled"));
+        return;
+      }
       if (code !== 0) {
         const detail = (stderr.trim() || stdout.trim()).slice(0, 500);
         reject(new Error(`${opts.label} exited with code ${code}` + (detail ? `: ${detail}` : "")));

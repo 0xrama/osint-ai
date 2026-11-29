@@ -155,12 +155,16 @@ is orientation and connections only:
 
 ```
 src/
-  web/server.ts            Web panel entry (scan/chat flows)
+  web/server.ts            Web panel entry (scan/chat flows); one serialized
+                            scan worker + POST /scans/:id/{cancel,retry}
   prompts.ts               Top-level analyst prompts (de-anonymization posture)
   types.ts                 Shared types (Candidate, FilteredItem, …)
   config/models.ts         Role→model registry; provider-aware resolution
   runtime/
     config.ts              .env.local loading → runtimeConfig (llm + firecrawl)
+    run-control.ts         Scan-wide cancellation/deadline/budgets. One
+                            RunControl per scan, propagated to every network/LLM
+                            leaf via AsyncLocalStorage (abort → ScanAbortedError)
     llm.ts                 promptOnce() — routes to the active provider
     agent.ts               runAgentWithTools() — provider-agnostic tool loop
     tools.ts               Tool defs: reddit_search, web_search, web_scrape,
@@ -196,12 +200,22 @@ src/
                             isContentlessEmail, looksLikeRealName (the copies had
                             already drifted — see gotcha 9)
     site-follower.ts       Personal-site link follower (mailto: + anchor labels)
+    coverage.ts            Coverage ledger: per-pass "checked / found nothing /
+                            stopped early / not checked" → report table
     findings.ts            Structured-findings JSON schema + repair + validation
     corroboration.ts       Cross-signal fusion, calibration, contradictions
     evidence.ts            Domain-separated identifier collections + verdict
     chat.ts                Report-grounded chat ("chat with the verdict")
   eval/                    Offline regression suite: fixtures, runner, schema
-  web/server.ts            Local web dashboard
+  web/server.ts            Local web dashboard (scan/chat flows)
+  web/scan-worker.ts       The serialized scan worker: applies one run's
+                            provider/model to process.env and restores it in a
+                            finally, so jobs can't inherit each other's
+                            override; `resolveEffectiveRuntime()` freezes the
+                            EFFECTIVE provider/model at enqueue (retry replays it)
+  web/job-store.ts         Durable scan-job state in SQLite (bun:sqlite):
+                            status/options/limits snapshot + append-only logs;
+                            boot marks unfinished jobs interrupted (explicit retry)
   integrations/linkedin.ts Browser Use LinkedIn search (optional)
 ```
 
@@ -230,6 +244,19 @@ Deterministic passes run *before* analysis so the LLM reasons about the leads
 as ground truth instead of re-discovering them non-deterministically every
 run. Keep that order.
 
+A scan is bounded by `RunControl` (`runtime/run-control.ts`): an operator
+cancel signal, a whole-scan deadline, and separate outbound-request / LLM-call
+budgets. Leaves acquire slots (Firecrawl, GitHub, probes, Wayback, download,
+CLI/twitter subprocesses, provider completions) and throw `ScanAbortedError`
+when a limit is hit. `runAudit` catches it per phase, stops launching passes,
+and still assembles a report whose `## Scan Coverage` block
+(`analysis/coverage.ts`) states per pass whether it was checked (and found
+nothing), stopped early (timed out / rate-limited / budget), skipped, or never
+ran. Deadline/budget stops save a partial report (`timed_out`); an operator
+cancel files none (`cancelled`). Jobs are persisted in
+`web/job-store.ts` (SQLite) so a restart turns unfinished work `interrupted`
+and offers an explicit retry — never silent resume.
+
 ## Style & conventions
 
 - TypeScript, ESM, run with [Bun](https://bun.sh); imports keep the `.ts`
@@ -255,7 +282,7 @@ run. Keep that order.
   and web dashboard are thin views over them.
 - Validation gate before finishing any change: `bun run typecheck` exits 0
   and `bun run test` passes (unit + the offline eval regression). The test
-  script runs `bun test --isolate`; see gotcha 11 for why a bare `bun test`
+  script runs `bun test --isolate`; see gotcha 12 for why a bare `bun test`
   is not equivalent.
   Adding an eval fixture? Bump the fixture-count assertion in
   `src/eval/eval.test.ts`.
@@ -281,18 +308,24 @@ variable. The non-obvious parts:
   a high value slower, not faster.
 - `GITHUB_TOKEN` (optional) raises the GitHub pass rate limit; unauth is
   60 req/h, which ample covers one audit.
+- Scan-wide limits: `OSINT_SCAN_DEADLINE_MS` (default 60 min),
+  `OSINT_MAX_OUTBOUND_REQUESTS` (default 500), `OSINT_MAX_LLM_CALLS`
+  (default 120). The panel's scan form can override them per job; the snapshot
+  is persisted and reused by a retry.
 
 ## Commands
 
 ```bash
-bun start                                # start the web panel
+bun start                                # start the web panel (127.0.0.1 only)
 bun run init-env                         # create the environment template
 bun run typecheck                        # gate — must pass
 bun run test                             # gate — unit + eval regression (`bun test --isolate`)
 ```
 
 Outputs: reports → `reports/report_<user>_<timestamp>.md` and `.json`
-(gitignored); downloaded archives → `data/*.jsonl` (gitignored). Typical
+(gitignored, written atomically via temp+rename); downloaded archives →
+`data/*.jsonl` (gitignored); durable scan jobs →
+`data/scan-jobs.sqlite` (gitignored). Typical
 timing on claude-code/GLM for a ~25-item account: 5–11 min; multi-chunk
 consolidation accounts: 20–40 min (the `claude -p` cold-start dominates);
 `--provider openai` is roughly half.
@@ -353,7 +386,17 @@ consolidation accounts: 20–40 min (the `claude -p` cold-start dominates);
    its own survivors with `onlyMainContent:false` (bios and sidebars are the
    point). The LLM's `web_search` tool is the one caller that wants previews.
 
-11. **Test files share one process, and `mock.module()` is forever.** Bun runs
+11. **A scan abort must never be swallowed as an ordinary failure.** Every
+    per-item resilience catch (`return null`, `continue`, "failed (continuing)")
+    predates `ScanAbortedError` and would silently turn a deadline/budget stop
+    into "no data" — exactly the "not checked reads as checked-and-clean" bug
+    coverage.ts exists to prevent. When adding or touching a catch in a network
+    leaf, rethrow `ScanAbortedError` (or use `throwIfScanAborted`, which also
+    maps a raw `AbortError` from a killed fetch/CLI when the control is
+    stopped). The budget acquire belongs at the network boundary (firecrawl,
+    ghGet, defaultFetch*, runCli, twitterExec), not in the orchestrator.
+
+12. **Test files share one process, and `mock.module()` is forever.** Bun runs
     every test file in the same process, `mock.module()` replaces a module for
     the whole process, and `mock.restore()` does NOT undo it (verified on Bun
     1.3.14: the re-imported module still returns the mock). So
@@ -362,3 +405,25 @@ consolidation accounts: 20–40 min (the `claude -p` cold-start dominates);
     therefore runs with `--isolate` (fresh module registry per file), wired in
     the `test` script. Run `bun run test`, not a bare `bun test`, when a test
     result looks impossible.
+
+13. **An outage must never read as "checked — nothing found".** Per-item
+    resilience (`return null`, "failed (continuing)") is right, but a pass
+    whose every check failed (`existence-probe` bot walls, Wayback CDX 5xx) has
+    checked *nothing*: recording that as `checked-empty` turns a network
+    failure into a clean result. Count answered vs unanswered checks and route
+    them through `coverageStatusFromChecks` (`attempted` / `unanswered` /
+    `found`) — all-unanswered ⇒ `failed`, some-unanswered ⇒ `partial`, and only
+    a fully answered pass may claim `checked-empty`. Likewise every attempt and
+    every retry is a real request/completion: charge the budget per attempt
+    (never once before a retry loop) and make every backoff/Retry-After wait
+    `sleepUnlessAborted`, or a cancel sits out the pause and keeps the serial
+    scan worker blocked. That includes retries INSIDE a vendor SDK: the OpenAI
+    client is constructed with `maxRetries: 0` because its internal retry loop
+    issues HTTP requests the budget never sees (a one-call budget produced two
+    requests); transient retries live in `openai.ts`'s metered wrapper instead.
+
+14. **The panel binds `127.0.0.1`, and that is not configurable.** It has no
+    authentication and serves the entire report archive (identifiers,
+    locations, employers) plus the ability to start scans. Exposing it on
+    `0.0.0.0` for convenience would publish that to the local network; use an
+    SSH tunnel if the panel is ever needed from another machine.

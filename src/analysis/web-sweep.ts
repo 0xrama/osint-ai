@@ -49,6 +49,7 @@ import {
 import { generateDriftVariants, groupDriftKeys } from "./handle-drift.ts";
 import { followWebsite } from "./site-follower.ts";
 import { ioConcurrency, mapPool } from "./concurrency.ts";
+import { activeRunControl, combineSignals, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
 import { RESERVED_SEED_WORDS, isSeededHandleWord } from "./text-heuristics.ts";
 
 export { RESERVED_SEED_WORDS, isSeededHandleWord };
@@ -593,12 +594,16 @@ async function fetchRedditAbout(
   username: string,
 ): Promise<{ text: string; createdUtc?: number; karma?: number } | null> {
   const url = `https://www.reddit.com/user/${encodeURIComponent(username)}/about.json`;
+  // One outbound request against the scan budget (see runtime/run-control.ts).
+  const runControl = activeRunControl();
+  runControl?.acquireOutbound(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
+  const combined = combineSignals(controller.signal, runControl?.signal);
   try {
     const res = await fetch(url, {
       headers: { "User-Agent": SWEEP_UA, Accept: "application/json" },
-      signal: controller.signal,
+      signal: combined.signal,
     });
     if (!res.ok) return null;
     const data = (await res.json() as any)?.data;
@@ -620,9 +625,11 @@ async function fetchRedditAbout(
       createdUtc: Number(data.created_utc) || undefined,
       karma,
     };
-  } catch {
+  } catch (err) {
+    throwIfScanAborted(err);
     return null;
   } finally {
+    combined.dispose();
     clearTimeout(timer);
   }
 }
@@ -659,7 +666,10 @@ async function scrapeCandidate(
 
   // Personal site: the follower's <a href> preservation catches emails that
   // never render as visible text; expand identity sub-pages too.
-  const site = await followSite(url).catch(() => null);
+  const site = await followSite(url).catch((err) => {
+    if (err instanceof ScanAbortedError) throw err;
+    return null;
+  });
   if (site?.text && site.text.trim().length > 80) {
     return { text: site.text, title: url, links: urlsInText(site.text) };
   }
@@ -671,7 +681,8 @@ async function scrapeCandidate(
       title: page.title,
       links: page.links ?? [],
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof ScanAbortedError) throw err;
     return null;
   }
 }
@@ -735,6 +746,7 @@ export async function runDeterministicWebSweep(
         // the previews, so the flag is per-call.
         return await doSearch(query, { limit: 5, scrape: false });
       } catch (err: any) {
+        if (err instanceof ScanAbortedError) throw err;
         onProgress?.(`[web-sweep] search failed (${query}): ${err?.message ?? err}`);
         return [] as Awaited<ReturnType<typeof searchWeb>>;
       }
@@ -798,6 +810,7 @@ export async function runDeterministicWebSweep(
       try {
         return await scrapeCandidate(c.url, doScrape, doFollowSite);
       } catch (err: any) {
+        if (err instanceof ScanAbortedError) throw err;
         onProgress?.(`[web-sweep] scrape failed (${c.url}): ${err?.message ?? err}`);
         return null;
       }

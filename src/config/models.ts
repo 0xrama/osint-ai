@@ -16,7 +16,7 @@
  * OPENAI_MODEL env var, or edit MODEL_REGISTRY below to split differently.
  */
 
-import { resolveProvider } from "../runtime/providers/index.ts";
+import { modelEnvKey, resolveProvider, type Provider } from "../runtime/providers/index.ts";
 
 export type ModelRole = "subagent" | "synthesis";
 
@@ -46,6 +46,17 @@ export const MODEL_REGISTRY: Record<ModelRole, string> = {
 /** The single default model id (used by resolveModel's fallback + status display). */
 export const DEFAULT_MODEL = DEFAULT_SUBAGENT_MODEL;
 
+/** Per-provider model default, used when that provider's model env is unset.
+ *  (openai resolves per role from MODEL_REGISTRY instead — one model per
+ *  boundary for the CLIs, role tiers for the API backends.) */
+const PROVIDER_MODEL_DEFAULTS: Record<Provider, string> = {
+  openai: DEFAULT_SUBAGENT_MODEL, // unused: openai resolves through MODEL_REGISTRY
+  "claude-code": DEFAULT_CLAUDE_CODE_MODEL,
+  "codex-cli": DEFAULT_CODEX_CLI_MODEL,
+  pi: DEFAULT_PI_MODEL,
+  antigravity: DEFAULT_ANTIGRAVITY_MODEL,
+};
+
 /**
  * Resolve a model id for a given role. Provider-aware:
  *   - claude-code: CLAUDE_CODE_MODEL env (or DEFAULT_CLAUDE_CODE_MODEL). Role
@@ -56,31 +67,25 @@ export const DEFAULT_MODEL = DEFAULT_SUBAGENT_MODEL;
  *   - antigravity: ANTIGRAVITY_MODEL / AGY_MODEL env (or DEFAULT_ANTIGRAVITY_MODEL).
  *     Role tiers are ignored.
  *   - openai: OPENAI_MODEL env (overrides every role) → MODEL_REGISTRY[role].
+ *
+ * The provider→env-key mapping lives in providers/index.ts (modelEnvKey),
+ * shared with the per-run env application, so the two can never disagree
+ * about which variable a job's model override lands in.
  */
 export function resolveModel(role: ModelRole = "subagent"): string {
   const provider = resolveProvider();
-  if (provider === "claude-code") {
-    return process.env.CLAUDE_CODE_MODEL?.trim() || DEFAULT_CLAUDE_CODE_MODEL;
-  }
-  if (provider === "codex-cli") {
-    return process.env.CODEX_CLI_MODEL?.trim() || DEFAULT_CODEX_CLI_MODEL;
-  }
-  if (provider === "pi") {
-    return process.env.PI_MODEL?.trim() || DEFAULT_PI_MODEL;
+  const envModel = process.env[modelEnvKey(provider)]?.trim();
+  if (provider === "openai") {
+    if (envModel) return envModel;
+    const registered = (MODEL_REGISTRY as Record<string, string | undefined>)[
+      role
+    ];
+    return registered ?? DEFAULT_MODEL;
   }
   if (provider === "antigravity") {
-    return (
-      process.env.ANTIGRAVITY_MODEL?.trim() ||
-      process.env.AGY_MODEL?.trim() ||
-      DEFAULT_ANTIGRAVITY_MODEL
-    );
+    return envModel || process.env.AGY_MODEL?.trim() || DEFAULT_ANTIGRAVITY_MODEL;
   }
-  const env = process.env.OPENAI_MODEL;
-  if (env && env.trim()) return env.trim();
-  const registered = (MODEL_REGISTRY as Record<string, string | undefined>)[
-    role
-  ];
-  return registered ?? DEFAULT_MODEL;
+  return envModel || PROVIDER_MODEL_DEFAULTS[provider];
 }
 
 /** Human-readable summary of the active provider + role split, for logs. */

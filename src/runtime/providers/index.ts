@@ -55,18 +55,50 @@ function normalizeProvider(value: string): Provider {
   );
 }
 
+/** A captured environment. The panel resolves a job's EFFECTIVE provider at
+ *  enqueue time against a boot-time snapshot of this shape, because a running
+ *  scan mutates process.env for its own run (see web/scan-worker.ts). */
+export type EnvLike = Record<string, string | undefined>;
+
 /**
- * Resolve the active provider. `overrides.provider` (from --provider) wins,
- * then LLM_PROVIDER env, then auto-detect from credentials.
+ * Resolve the active provider. `overrides.provider` (from --provider or a
+ * job's saved snapshot) wins, then LLM_PROVIDER, then auto-detect from
+ * credentials.
+ *
+ * `overrides.env` reads a captured environment instead of the live
+ * process.env. That is how the web panel asks "what would a scan with these
+ * options actually run?" without racing the scan that is currently mutating
+ * process.env for its own run.
  */
-export function resolveProvider(overrides: { provider?: string } = {}): Provider {
-  const explicit = overrides.provider ?? process.env.LLM_PROVIDER;
+export function resolveProvider(overrides: { provider?: string; env?: EnvLike } = {}): Provider {
+  const env = overrides.env ?? process.env;
+  const explicit = overrides.provider ?? env.LLM_PROVIDER;
   if (explicit) return normalizeProvider(explicit);
 
-  if (process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL) return "openai";
+  if (env.OPENAI_API_KEY || env.OPENAI_BASE_URL) return "openai";
 
   // No API credentials present → fall back to the Claude Code CLI session.
   return "claude-code";
+}
+
+/**
+ * The env var that overrides the model for a provider. ONE definition, shared
+ * by the per-run environment application (web/scan-worker.ts) and
+ * resolveModel() — a second copy would drift (see gotcha 9 in AGENTS.md).
+ */
+export function modelEnvKey(provider: Provider): string {
+  switch (provider) {
+    case "openai":
+      return "OPENAI_MODEL";
+    case "claude-code":
+      return "CLAUDE_CODE_MODEL";
+    case "codex-cli":
+      return "CODEX_CLI_MODEL";
+    case "pi":
+      return "PI_MODEL";
+    case "antigravity":
+      return "ANTIGRAVITY_MODEL";
+  }
 }
 
 let cachedClient: LLMClient | null = null;
@@ -121,7 +153,12 @@ export function getLLMClient(overrides: { provider?: string } = {}): LLMClient {
 
   if (provider === "openai") {
     const { apiKey, baseURL } = runtimeConfig.llm;
-    const sdk = new OpenAI({ apiKey, baseURL });
+    // `maxRetries: 0` is load-bearing, not cosmetic: the SDK retries 429/5xx/
+    // transport errors internally, and those retries are invisible to the scan
+    // budget — a one-call budget could still hit the endpoint three times.
+    // Every retry goes through OpenAILLMClient.createCompletion() instead,
+    // where each attempt charges an LLM slot and the wait is abortable.
+    const sdk = new OpenAI({ apiKey, baseURL, maxRetries: 0 });
     cachedClient = new OpenAILLMClient(sdk, process.env.OPENAI_MODEL?.trim() || "(role-based)");
   } else if (provider === "claude-code") {
     cachedClient = new ClaudeCodeClient("(claude-code default)");

@@ -37,6 +37,7 @@
  * Adapted from the "deanonymizer" reference project's link-follower.
  */
 
+import { activeRunControl, combineSignals, throwIfScanAborted } from "../runtime/run-control.ts";
 import { ioConcurrency, mapPool } from "./concurrency.ts";
 
 const MAX_BYTES = 2_000_000;
@@ -334,7 +335,12 @@ async function fetchRaw(
     // hop's clock rather than run unbounded ahead of it. It then spans the
     // request and the body read, and is cleared only when the hop is finished.
     const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? TIMEOUT_MS);
+    // Each hop is one outbound request against the scan budget, and the hop's
+    // signal is combined with the scan's so a cancel/deadline aborts it.
+    const runControl = activeRunControl();
+    const combined = combineSignals(controller.signal, runControl?.signal);
     try {
+      runControl?.acquireOutbound(current);
       // Each hop is its own destination: the host the URL names AND the
       // addresses it resolves to. Redirects are followed BY HAND for this.
       if (!(await isAllowedDestination(current, { ...deps, signal: controller.signal }))) {
@@ -346,9 +352,12 @@ async function fetchRaw(
           "User-Agent": UA,
           Accept: "text/html,text/plain;q=0.9,*/*;q=0.1",
         },
-        signal: controller.signal,
+        signal: combined.signal,
         redirect: "manual",
-      }).catch(() => null);
+      }).catch((err) => {
+        throwIfScanAborted(err);
+        return null;
+      });
       if (!res) return null;
 
       if (res.status >= 300 && res.status < 400) {
@@ -368,9 +377,11 @@ async function fetchRaw(
 
       const html = await readBody(res, controller.signal);
       return html === null ? null : { html, text: extractText(html) };
-    } catch {
+    } catch (err) {
+      throwIfScanAborted(err);
       return null;
     } finally {
+      combined.dispose();
       clearTimeout(timer);
     }
   }

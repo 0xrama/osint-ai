@@ -20,10 +20,16 @@
  *
  * All I/O goes through one DI seam (`opts.deps.fetchJson`); tests inject
  * fakes and never touch the network. Per-query errors are swallowed — the
- * Wayback API is famously flaky and must never abort a run. Snapshots are
- * LEADS: an archived capture may predate a rename or reclaim, so the handle
- * in an old snapshot may have belonged to someone else entirely.
+ * Wayback API is famously flaky and must never abort a run (a scan-level
+ * abort is the one exception: it is rethrown so the pipeline stops). Swallowed
+ * is not the same as ignored, though: the result counts answered vs unanswered
+ * queries so coverage can report a fully-erroring pass as `failed` instead of
+ * "checked — nothing found" (see coverage.ts).
+ * Snapshots are LEADS: an archived capture may predate a rename or reclaim,
+ * so the handle in an old snapshot may have belonged to someone else entirely.
  */
+
+import { activeRunControl, combineSignals, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
 
 export interface ArchiveSnapshot {
   /** Canonical CDX URL key (e.g. "twitter.com/handle/"). */
@@ -38,6 +44,13 @@ export interface ArchiveSnapshot {
 
 export interface ArchivePassResult {
   snapshots: ArchiveSnapshot[];
+  /** CDX queries attempted (handles × profile-URL patterns). */
+  queriesAttempted: number;
+  /** Queries that came back with a usable CDX response (possibly containing
+   *  zero captures). `queriesAttempted - queriesSucceeded` is the number of
+   *  URLs whose archive history is UNKNOWN — an unanswered query is not
+   *  evidence that a profile was never archived. */
+  queriesSucceeded: number;
 }
 
 /** Profile-URL patterns worth archive lookups. Ordered highest-signal first
@@ -75,15 +88,22 @@ const MAX_HANDLES_DEFAULT = 2;
 /** Real-network fetchJson: 10s hard timeout, never throws (null on failure —
  *  swallowed upstream as "no snapshots for this query"). */
 async function defaultFetchJson(url: string): Promise<any> {
+  // One CDX query = one outbound request against the scan budget.
+  const runControl = activeRunControl();
+  runControl?.acquireOutbound(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const combined = combineSignals(controller.signal, runControl?.signal);
   try {
-    const res = await fetch(url, { headers: { "User-Agent": UA }, signal: controller.signal });
+    const res = await fetch(url, { headers: { "User-Agent": UA }, signal: combined.signal });
     if (!res.ok) return null;
     return await res.json();
-  } catch {
+  } catch (err) {
+    // An aborted scan must stop the pass, not degrade into "no snapshots".
+    throwIfScanAborted(err);
     return null;
   } finally {
+    combined.dispose();
     clearTimeout(timer);
   }
 }
@@ -156,24 +176,34 @@ export async function runArchivePass(
   const patterns = archiveHandles.flatMap((handle) => profilePatterns(handle));
   const responses = await mapPool(patterns, ioConcurrency(3), async (pattern) => {
     // Per-query resilience: the CDX API wobbles constantly — a failed
-    // query just means "no data for this URL", never an abort.
+    // query just means "no data for this URL", never an abort. It is still
+    // reported (as an unanswered query) so coverage can say the URL was not
+    // checked instead of implying the archive has nothing.
     try {
-      return await fetchJson(cdxUrl(pattern));
-    } catch {
+      const json = await fetchJson(cdxUrl(pattern));
+      // `null`/`undefined` is the network layer's "this query failed" signal
+      // (see defaultFetchJson); a successful CDX call is always an array.
+      return json === null || json === undefined ? null : json;
+    } catch (err) {
+      if (err instanceof ScanAbortedError) throw err;
       return null; // this pattern contributes nothing
     }
   });
 
   const byUrl = new Map<string, ArchiveSnapshot>();
+  let succeeded = 0;
   for (const json of responses) {
-    if (json) mergeRows(json, byUrl);
+    if (json === null || json === undefined) continue;
+    succeeded++;
+    mergeRows(json, byUrl);
   }
 
   const snapshots = [...byUrl.values()];
   onProgress?.(
-    `[archive-pass] Done: ${snapshots.length} archived profile URL(s) with 200-status captures.`,
+    `[archive-pass] Done: ${snapshots.length} archived profile URL(s) with 200-status captures ` +
+      `(${succeeded}/${patterns.length} CDX queries answered).`,
   );
-  return { snapshots };
+  return { snapshots, queriesAttempted: patterns.length, queriesSucceeded: succeeded };
 }
 
 /** YYYYMMDDhhmmss CDX stamp → unix ms (UTC), for cake-day comparison. */

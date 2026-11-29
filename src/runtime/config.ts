@@ -97,6 +97,17 @@ export function ensureEnvExample(): void {
 		"# MAX_ITEMS_PER_AGENT_CHUNK; raising it above that splits every bucket and",
 		"# adds a sub-agent call plus a consolidation call per chunk.",
 		"DEEP_MAX_ITEMS_PER_DOMAIN=180",
+		"",
+		"# ── Scan-wide limits (per job; the web form can override) ─────",
+		"# Whole-scan wall-clock deadline. A scan that hits it stops launching",
+		"# passes and saves a PARTIAL report whose Scan Coverage table states what",
+		"# was not checked (job status: timed_out).",
+		"OSINT_SCAN_DEADLINE_MS=3600000",
+		"# Max outbound HTTP requests per scan (Firecrawl, GitHub, probes, Wayback,",
+		"# Reddit download, twitter-cli). Exhaustion ends the scan the same way.",
+		"OSINT_MAX_OUTBOUND_REQUESTS=500",
+		"# Max LLM invocations per scan (completions, agent steps, repair retries).",
+		"OSINT_MAX_LLM_CALLS=120",
 	].join("\n");
 	writeFileSync(ENV_PATH, body + "\n");
 }

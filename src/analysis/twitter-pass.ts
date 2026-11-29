@@ -31,6 +31,7 @@
  * so the pass degrades gracefully and never aborts a run.
  */
 
+import { activeRunControl, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
 import { spawn } from "node:child_process";
 import {
   extractDirectIdentifiers,
@@ -176,8 +177,21 @@ async function twitterExec(
 ): Promise<{ stdout: string; code: number }> {
   assertReadOnly(args);
   const bin = twitterBin();
+  // One twitter-cli invocation = one outbound request against the scan budget.
+  const runControl = activeRunControl();
+  runControl?.acquireOutbound(`twitter-cli ${args[0] ?? ""}`);
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+
+    let scanAborted = false;
+    const onScanAbort = () => {
+      scanAborted = true;
+      child.kill("SIGKILL");
+    };
+    if (runControl) {
+      if (runControl.signal.aborted) onScanAbort();
+      else runControl.signal.addEventListener("abort", onScanAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       child.kill();
@@ -190,8 +204,13 @@ async function twitterExec(
     child.stdout?.on("data", (b: Buffer) => { stdout += b.toString("utf8"); });
     child.stderr?.on("data", (b: Buffer) => { stderr += b.toString("utf8"); });
 
+    const detach = () => {
+      if (runControl) runControl.signal.removeEventListener("abort", onScanAbort);
+    };
+
     child.on("error", (err: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      detach();
       if (err.code === "ENOENT") {
         reject(new Error(
           `twitter-pass: '${bin}' not found in PATH. Install twitter-cli (uv tool install twitter-cli) or set TWITTER_CLI_BIN.`,
@@ -203,6 +222,11 @@ async function twitterExec(
 
     child.on("close", (code) => {
       clearTimeout(timer);
+      detach();
+      if (scanAborted) {
+        reject(new ScanAbortedError(runControl?.abortReason ?? "cancelled"));
+        return;
+      }
       resolve({ stdout, code: code ?? 1 });
     });
   });
@@ -302,7 +326,8 @@ export async function twitterAvailable(deps: TwitterDeps = {}): Promise<boolean>
         ? String(user.screenName ?? user.username ?? "").replace(/^@/, "").toLowerCase()
         : undefined,
     };
-  } catch {
+  } catch (err) {
+    throwIfScanAborted(err);
     availabilityCache = { bin, checkedAt: Date.now(), available: false };
   }
   return availabilityCache?.available ?? false;
@@ -333,7 +358,8 @@ export async function fetchTwitterUser(
     const env = parseEnvelope(stdout);
     if (env?.ok !== true) return null;
     return normalizeUserProfile(env.data);
-  } catch {
+  } catch (err) {
+    throwIfScanAborted(err);
     return null;
   }
 }
@@ -361,7 +387,8 @@ export async function fetchTwitterFollowing(
         ? env.data.users
         : [];
     return list.map(normalizeUserProfile).filter((u): u is TwitterUserProfile => u !== null);
-  } catch {
+  } catch (err) {
+    throwIfScanAborted(err);
     return [];
   }
 }
@@ -392,7 +419,8 @@ export async function fetchTwitterUserTweets(
       .map((t: any) => String(t?.text ?? t?.full_text ?? "").trim())
       .filter(Boolean)
       .slice(0, capped);
-  } catch {
+  } catch (err) {
+    throwIfScanAborted(err);
     return [];
   }
 }

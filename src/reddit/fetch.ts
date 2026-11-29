@@ -15,6 +15,7 @@
  */
 
 import { ioConcurrency, mapPool } from "../analysis/concurrency.ts";
+import { activeRunControl, combineSignals, sleepUnlessAborted, throwIfScanAborted } from "../runtime/run-control.ts";
 
 const ARCTIC_SHIFT = "https://arctic-shift.photon-reddit.com/api";
 const PULLPUSH = "https://api.pullpush.io/reddit/search";
@@ -142,11 +143,19 @@ function isMemeSubreddit(sub: string): boolean {
 async function fetchJSON(url: string, retries = 2, timeoutMs = 30_000): Promise<any> {
 	let rateLimitRetries = 0;
 	const maxRateLimitRetries = 3;
+	const runControl = activeRunControl();
 	for (let attempt = 0; attempt <= retries; attempt++) {
+		// EVERY attempt is one outbound request against the scan budget —
+		// including backoff retries and Retry-After repeats. Charging once
+		// outside the loop let a retrying scan issue up to 6 requests per
+		// charged slot (2 retries + 3 rate-limit repeats), so the limit could
+		// be blown wide open exactly when the remote service was pushing back.
+		runControl?.acquireOutbound(url);
+		const combined = combineSignals(AbortSignal.timeout(timeoutMs), runControl?.signal);
 		try {
 			const res = await fetch(url, {
 				headers: { "User-Agent": "osint-ai/1.0 (by u/osint-ai-bot)" },
-				signal: AbortSignal.timeout(timeoutMs),
+				signal: combined.signal,
 			});
 			if (res.status === 429) {
 				rateLimitRetries++;
@@ -156,17 +165,22 @@ async function fetchJSON(url: string, retries = 2, timeoutMs = 30_000): Promise<
 				}
 				const wait = (parseInt(res.headers.get("retry-after") || "30") + Math.random() * 5) * 1000;
 				console.error(`[rate-limit] Waiting ${Math.round(wait)}ms (attempt ${rateLimitRetries}/${maxRateLimitRetries})...`);
-				await new Promise((r) => setTimeout(r, wait));
+				// Abortable wait: Retry-After can be 30s+, and a cancel must not sit
+				// in that sleep holding the scan worker.
+				await sleepUnlessAborted(wait, runControl);
 				attempt--; // don't burn a regular retry on rate limits
 				continue;
 			}
 			if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
 			return await res.json();
 		} catch (err) {
+			throwIfScanAborted(err);
 			if (attempt === retries) throw err;
 			const delay = Math.round(2000 * Math.pow(2, attempt) * (0.8 + Math.random() * 0.4));
 			console.error(`[retry] ${(err as Error).message} — retrying in ${delay}ms`);
-			await new Promise((r) => setTimeout(r, delay));
+			await sleepUnlessAborted(delay, runControl);
+		} finally {
+			combined.dispose();
 		}
 	}
 }
@@ -191,6 +205,7 @@ async function safeFetch<T>(
 		]);
 		return result;
 	} catch (err: any) {
+		throwIfScanAborted(err);
 		console.error(`[fetch] ${label} skipped: ${err.message}`);
 		return [];
 	}
@@ -358,7 +373,8 @@ async function fetchAllArcticInWindow(
 		let data: any;
 		try {
 			data = await fetchWithTimeout(url, 20_000);
-		} catch {
+		} catch (err) {
+			throwIfScanAborted(err);
 			break; // timeout or error, move to next window
 		}
 
@@ -404,9 +420,10 @@ async function fetchAllArcticDeep(
 			allResults.push(results);
 		}
 
-		// Respectful delay between windows
+		// Respectful delay between windows (abortable: a cancel must not park
+		// here for the rest of the window gap).
 		if (i < windows.length - 1) {
-			await new Promise((r) => setTimeout(r, 2000 + Math.random() * 2000));
+			await sleepUnlessAborted(2000 + Math.random() * 2000);
 		}
 	}
 
@@ -437,7 +454,8 @@ async function fetchAllPullpushInWindow(
 		let data: any;
 		try {
 			data = await fetchWithTimeout(url, 20_000);
-		} catch {
+		} catch (err) {
+			throwIfScanAborted(err);
 			break;
 		}
 
@@ -484,7 +502,7 @@ async function fetchAllPullpushDeep(
 		}
 
 		if (i < windows.length - 1) {
-			await new Promise((r) => setTimeout(r, 3000 + Math.random() * 2000));
+			await sleepUnlessAborted(3000 + Math.random() * 2000);
 		}
 	}
 
@@ -509,7 +527,8 @@ async function fetchAllRedditAPI(
 		let data: any;
 		try {
 			data = await fetchWithTimeout(url, 15_000);
-		} catch {
+		} catch (err) {
+			throwIfScanAborted(err);
 			break;
 		}
 
@@ -527,7 +546,7 @@ async function fetchAllRedditAPI(
 		if (!after || page > maxPages) break;
 
 		// Be gentle to Reddit's API
-		await new Promise((r) => setTimeout(r, 1500));
+		await sleepUnlessAborted(1500);
 	}
 
 	return results;
@@ -568,7 +587,8 @@ export async function fetchThreadContext(
 	let data: any[];
 	try {
 		data = await fetchWithTimeout(url, 15_000);
-	} catch {
+	} catch (err) {
+		throwIfScanAborted(err);
 		return null;
 	}
 
@@ -871,7 +891,7 @@ export async function enrichWithThreadContext(
 	await mapPool(priorityItems, ioConcurrency(4), async (pi) => {
 		const ctx = await fetchThreadContext(pi.permalink, pi.subreddit, pi.link_id).catch(() => null);
 		contexts.set(pi.item.id, ctx);
-		await new Promise((r) => setTimeout(r, 300));
+		await sleepUnlessAborted(300);
 		return null;
 	});
 

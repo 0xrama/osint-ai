@@ -953,6 +953,28 @@ nav {
 	font-weight: 400;
 }
 
+.feed-tail {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+
+.mini-actions {
+	display: flex;
+	gap: 4px;
+}
+
+.mini-actions .text-button {
+	font-size: 10px;
+	padding: 4px 8px;
+}
+
+.panel-head-actions {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+
 .feed-item small {
 	display: block;
 	margin-top: 3px;
@@ -984,9 +1006,15 @@ nav {
 	background: var(--pale-green);
 }
 .stamp.failed,
-.stamp.danger {
+.stamp.danger,
+.stamp.timed_out,
+.stamp.interrupted {
 	color: var(--pale-red-ink);
 	background: var(--pale-red);
+}
+.stamp.cancelled {
+	color: var(--text-dim);
+	background: var(--surface-3);
 }
 .stamp.idle,
 .stamp.neutral {
@@ -1066,6 +1094,19 @@ select {
 	display: flex;
 	gap: 10px;
 	flex-wrap: wrap;
+}
+
+.limit-row {
+	grid-column: 1 / -1;
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 10px;
+}
+
+@media (max-width: 720px) {
+	.limit-row {
+		grid-template-columns: 1fr;
+	}
 }
 
 .toggle {

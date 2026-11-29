@@ -1,4 +1,5 @@
 import { runtimeConfig } from "./config.ts";
+import { activeRunControl, combineSignals, throwIfScanAborted } from "./run-control.ts";
 
 export interface FirecrawlSearchResult {
 	query: string;
@@ -45,6 +46,12 @@ const SCRAPE_TIMEOUT_MS = 60_000;
  * fetch with a hard timeout + one retry. A hung Firecrawl instance (or a slow
  * page render) must never stall a whole sweep — before this guard, an
  * unreachable instance froze the pipeline indefinitely.
+ *
+ * Also the scan-budget seam: every ATTEMPT (retry included) acquires one
+ * outbound-request slot from the active scan's RunControl, and the request's
+ * signal is combined with the scan's so a cancel/deadline aborts in-flight
+ * requests immediately. Outside a scan there is no control and this is a
+ * no-op.
  */
 async function fetchWithTimeout(
 	url: string,
@@ -52,16 +59,23 @@ async function fetchWithTimeout(
 	timeoutMs: number,
 	retries = 1,
 ): Promise<Response> {
+	const runControl = activeRunControl();
 	let lastErr: unknown;
 	for (let attempt = 0; attempt <= retries; attempt++) {
+		runControl?.acquireOutbound(`firecrawl ${url}`);
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		const combined = combineSignals(controller.signal, runControl?.signal);
 		try {
-			return await fetch(url, { ...init, signal: controller.signal });
+			return await fetch(url, { ...init, signal: combined.signal });
 		} catch (err) {
+			// A scan-level abort must surface as ScanAbortedError, not a bare
+			// AbortError the per-item resilience catches would swallow.
+			throwIfScanAborted(err);
 			lastErr = err;
 			if (attempt < retries) await new Promise((r) => setTimeout(r, 1500));
 		} finally {
+			combined.dispose();
 			clearTimeout(timer);
 		}
 	}

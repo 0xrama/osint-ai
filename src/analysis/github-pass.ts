@@ -27,6 +27,7 @@
 
 import { ioConcurrency, mapPool } from "./concurrency.ts";
 import { isContentlessEmail } from "./text-heuristics.ts";
+import { activeRunControl, combineSignals, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
 
 export interface GitHubCommitAuthor {
   name: string;
@@ -92,16 +93,24 @@ function headers(): Record<string, string> {
 async function ghGet(
   url: string,
 ): Promise<{ status: number; json: any } | null> {
+  // Scan-budget seam: each GitHub REST call is one outbound request, and the
+  // request carries the scan signal so a cancel/deadline aborts it.
+  const runControl = activeRunControl();
+  runControl?.acquireOutbound(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const combined = combineSignals(controller.signal, runControl?.signal);
   try {
-    const res = await fetch(url, { headers: headers(), signal: controller.signal });
+    const res = await fetch(url, { headers: headers(), signal: combined.signal });
     if (res.status === 404) return { status: 404, json: null };
     if (!res.ok) return { status: res.status, json: null };
     return { status: res.status, json: await res.json() };
-  } catch {
+  } catch (err) {
+    // An aborted scan must stop the pass, not degrade into "handle absent".
+    throwIfScanAborted(err);
     return null;
   } finally {
+    combined.dispose();
     clearTimeout(timer);
   }
 }
@@ -173,7 +182,10 @@ async function fetchCommitAuthors(
   // the surviving `repo` attribution must not depend on response arrival order.
   const responses = await mapPool(repos, ioConcurrency(3), (repo) =>
     ghGetFn(`https://api.github.com/repos/${repo.full_name}/commits?per_page=${commitsPerRepo}`).catch(
-      () => null,
+      (err) => {
+        if (err instanceof ScanAbortedError) throw err;
+        return null;
+      },
     ),
   );
 
@@ -306,7 +318,10 @@ export async function runGitHubPass(
     if (rateLimited || budget <= 0) return null;
     budget--;
     requests++;
-    const res = await doGhGet(url).catch(() => null);
+    const res = await doGhGet(url).catch((err) => {
+      if (err instanceof ScanAbortedError) throw err;
+      return null;
+    });
     if (res && (res.status === 403 || res.status === 429)) rateLimited = true;
     return res;
   };

@@ -66,6 +66,10 @@ describe("runArchivePass (parsing)", () => {
     // github queries errored and contributed nothing; twitter rows survived.
     expect(res.snapshots.some((s) => s.url === "twitter.com/fixtureone/")).toBe(true);
     expect(res.snapshots.some((s) => s.url === "github.com/fixtureone")).toBe(false);
+    // ...and the failure is COUNTED, so coverage can say "partially checked"
+    // rather than implying the errored URLs have no archive history.
+    expect(res.queriesAttempted).toBe(5);
+    expect(res.queriesSucceeded).toBe(4);
   });
 
   test("every-erroring fetch → empty result, never a throw", async () => {
@@ -74,6 +78,26 @@ describe("runArchivePass (parsing)", () => {
       { deps: { fetchJson: async () => { throw new Error("down"); } } },
     );
     expect(res.snapshots).toEqual([]);
+    // Zero answered queries: an outage, not "nothing archived".
+    expect(res.queriesAttempted).toBe(5);
+    expect(res.queriesSucceeded).toBe(0);
+  });
+
+  test("a null response (HTTP error in the network layer) counts as unanswered", async () => {
+    const res = await runArchivePass(
+      ["fixtureone"],
+      { deps: { fetchJson: async () => null } },
+    );
+    expect(res.snapshots).toEqual([]);
+    expect(res.queriesAttempted).toBeGreaterThan(0);
+    expect(res.queriesSucceeded).toBe(0);
+  });
+
+  test("an answered-but-empty CDX response counts as a successful check", async () => {
+    const res = await runArchivePass(["fixtureone"], { deps: { fetchJson: fakeFetchJson(() => []) } });
+    expect(res.snapshots).toEqual([]);
+    expect(res.queriesSucceeded).toBe(res.queriesAttempted);
+    expect(res.queriesAttempted).toBe(5);
   });
 
   test("maxHandles caps handle count; handles deduped case-insensitively", async () => {

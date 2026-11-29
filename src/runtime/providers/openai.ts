@@ -8,6 +8,7 @@
  */
 
 import type OpenAI from "openai";
+import { activeRunControl, sleepUnlessAborted, throwIfScanAborted } from "../run-control.ts";
 import type {
   AgentStepParams,
   AgentStepResult,
@@ -64,10 +65,53 @@ function toOpenAIMessages(messages: LLMMessage[]): any[] {
   });
 }
 
+/** HTTP status carried by an SDK error (0 when the failure never got a
+ *  response — connection reset, DNS, timeout). */
+function errorStatus(err: any): number {
+  const raw = err?.status ?? err?.response?.status;
+  const status = Number(raw);
+  return Number.isFinite(status) ? status : 0;
+}
+
+/**
+ * Failures worth retrying at this (metered) layer: rate limits, server errors,
+ * and transport failures. A 4xx other than 429 is deterministic — the request
+ * shape is wrong — so retrying it only burns budget. The provider-shape
+ * rejections we know how to fix are handled by the field-drop path first.
+ */
+function isRetryable(err: any): boolean {
+  const status = errorStatus(err);
+  if (status === 0) return true; // no response at all
+  if (status === 429) return true;
+  if (status >= 500) return true;
+  return false;
+}
+
+/** `Retry-After` in ms, when the provider sent one (seconds, may be fractional). */
+function retryAfterMs(err: any): number | undefined {
+  const headers = err?.headers;
+  const raw =
+    typeof headers?.get === "function" ? headers.get("retry-after") : headers?.["retry-after"];
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const seconds = Number(raw);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined;
+}
+
 export class OpenAILLMClient implements LLMClient {
   readonly label = "openai";
   readonly model: string;
   private readonly client: OpenAI;
+
+  /**
+   * Total attempts (1 + retries) for a transient failure — 429, 5xx, transport.
+   *
+   * The SDK's OWN retry loop must stay disabled (`maxRetries: 0` where the
+   * client is constructed): it fires real HTTP requests that the scan budget
+   * never sees, so a one-call budget could produce several requests. Retries
+   * live HERE instead, where every attempt goes through `callCompletion()` and
+   * reserves a slot, and where the wait is abortable.
+   */
+  private static readonly MAX_ATTEMPTS = 3;
 
   constructor(client: OpenAI, model: string) {
     this.client = client;
@@ -75,22 +119,45 @@ export class OpenAILLMClient implements LLMClient {
   }
 
   private async createCompletion(request: any): Promise<any> {
-    try {
-      return await this.client.chat.completions.create(request);
-    } catch (err: any) {
-      const message = String(err?.message ?? "");
-      // Some OpenAI-compatible providers reject optional OpenAI-only fields.
-      // Retry without the offending field instead of aborting the whole run.
-      if ("parallel_tool_calls" in request && /parallel_tool_calls|unsupported|unknown|unrecognized|invalid/i.test(message)) {
-        const { parallel_tool_calls: _parallel, ...withoutParallel } = request;
-        return await this.client.chat.completions.create(withoutParallel);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.callCompletion(request);
+      } catch (err: any) {
+        // An SDK AbortError from a scan-level abort must not be mistaken for a
+        // provider-shape rejection and retried.
+        throwIfScanAborted(err);
+        const message = String(err?.message ?? "");
+        // Some OpenAI-compatible providers reject optional OpenAI-only fields.
+        // Retry without the offending field instead of aborting the whole run.
+        // The retry goes through callCompletion (NOT the SDK directly) so it
+        // reserves its own LLM slot: a retry is a real invocation, and charging
+        // only the first attempt let a provider that rejects one field issue two
+        // calls per charged slot.
+        if ("parallel_tool_calls" in request && /parallel_tool_calls|unsupported|unknown|unrecognized|invalid/i.test(message)) {
+          const { parallel_tool_calls: _parallel, ...withoutParallel } = request;
+          return await this.callCompletion(withoutParallel);
+        }
+        if ("response_format" in request && /response_format|json_object|unsupported|unknown|unrecognized|invalid/i.test(message)) {
+          const { response_format: _responseFormat, ...withoutResponseFormat } = request;
+          return await this.callCompletion(withoutResponseFormat);
+        }
+        if (attempt >= OpenAILLMClient.MAX_ATTEMPTS || !isRetryable(err)) throw err;
+        // Metered, abortable backoff. A cancelled scan must not sit out the wait.
+        const wait =
+          retryAfterMs(err) ??
+          Math.round(500 * Math.pow(2, attempt - 1) * (0.8 + Math.random() * 0.4));
+        await sleepUnlessAborted(wait);
       }
-      if ("response_format" in request && /response_format|json_object|unsupported|unknown|unrecognized|invalid/i.test(message)) {
-        const { response_format: _responseFormat, ...withoutResponseFormat } = request;
-        return await this.client.chat.completions.create(withoutResponseFormat);
-      }
-      throw err;
     }
+  }
+
+  /** One HTTP completion attempt: one LLM budget slot, carrying the scan
+   *  signal so a cancel/deadline aborts the request in flight. */
+  private async callCompletion(request: any): Promise<any> {
+    const runControl = activeRunControl();
+    runControl?.acquireLlm("openai completion");
+    const options = runControl ? { signal: runControl.signal } : undefined;
+    return await this.client.chat.completions.create(request, options);
   }
 
   async complete(params: CompleteParams): Promise<string> {

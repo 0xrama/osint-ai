@@ -17,6 +17,7 @@ const state = {
 	// the active one on refresh.
 	renderedViews: new Set(),
 	eventSource: null,
+	activeJobId: null,
 	chatHistory: [],
 	chatBusy: false,
 	// Live log — SSE events are coalesced through a rAF-driven queue so bursts
@@ -900,6 +901,23 @@ function fileCard(report) {
 	`;
 }
 
+const ACTIVE_STATUSES = new Set(["running", "queued"]);
+const RETRYABLE_STATUSES = new Set(["interrupted", "failed", "cancelled", "timed_out"]);
+
+function jobActions(job) {
+	const buttons = [];
+	if (ACTIVE_STATUSES.has(job.status)) {
+		buttons.push(`<button class="text-button" type="button" data-cancel-job="${escapeHtml(job.id)}">stop</button>`);
+	}
+	if (RETRYABLE_STATUSES.has(job.status)) {
+		buttons.push(`<button class="text-button" type="button" data-retry-job="${escapeHtml(job.id)}">retry</button>`);
+	}
+	if (job.reportFile) {
+		buttons.push(`<button class="text-button" type="button" data-open-report="${escapeHtml(job.reportFile)}">open</button>`);
+	}
+	return buttons.length ? `<span class="mini-actions">${buttons.join("")}</span>` : "";
+}
+
 function renderScanActivity() {
 	const items = state.jobs
 		.slice(0, 8)
@@ -908,9 +926,12 @@ function renderScanActivity() {
 		<div class="feed-item">
 			<div>
 				<strong>u/${escapeHtml(j.options.username)}</strong>
-				<small>${j.options.years}yr${j.options.web ? " · web" : ""}${j.options.twitter ? " · twitter" : ""} · ${formatDate(j.startedAt)}</small>
+				<small>${j.options.years}yr${j.options.web ? " · web" : ""}${j.options.twitter ? " · twitter" : ""} · ${formatDate(j.startedAt)}${j.retryOf ? " · retry" : ""}</small>
 			</div>
-			<span class="stamp ${j.status}">${j.status}</span>
+			<div class="feed-tail">
+				${jobActions(j)}
+				<span class="stamp ${escapeHtml(j.status)}">${escapeHtml(j.status)}</span>
+			</div>
 		</div>`,
 		)
 		.join("");
@@ -1066,6 +1087,13 @@ function chatSetBusy(busy) {
 async function submitScan(event) {
 	event.preventDefault();
 	const form = new FormData(event.currentTarget);
+	const deadlineMinutes = Number(form.get("deadlineMinutes"));
+	const maxOutboundRequests = Number(form.get("maxOutboundRequests"));
+	const maxLlmCalls = Number(form.get("maxLlmCalls"));
+	const limits = {};
+	if (deadlineMinutes > 0) limits.deadlineMs = Math.round(deadlineMinutes * 60_000);
+	if (maxOutboundRequests > 0) limits.maxOutboundRequests = maxOutboundRequests;
+	if (maxLlmCalls > 0) limits.maxLlmCalls = maxLlmCalls;
 	const payload = {
 		username: form.get("username"),
 		subjectName: form.get("subjectName"),
@@ -1075,6 +1103,7 @@ async function submitScan(event) {
 		web: form.has("web"),
 		twitter: form.has("twitter"),
 		json: form.has("json"),
+		...(Object.keys(limits).length > 0 ? { limits } : {}),
 	};
 	$("#liveLog").innerHTML = "";
 	$("#liveStatus").textContent = "starting";
@@ -1092,14 +1121,14 @@ async function submitScan(event) {
 
 function connectJob(id) {
 	if (state.eventSource) state.eventSource.close();
+	state.activeJobId = id;
+	$("#liveLog").innerHTML = "";
 	const source = new EventSource(`/api/scans/${id}/events`);
 	state.eventSource = source;
 	source.addEventListener("job", (event) => updateLiveJob(JSON.parse(event.data)));
-	source.addEventListener("complete", async (event) => {
-		updateLiveJob(JSON.parse(event.data));
-		await refresh();
-	});
-	source.addEventListener("failed", (event) => updateLiveJob(JSON.parse(event.data)));
+	for (const terminal of ["complete", "failed", "cancelled", "timed_out"]) {
+		source.addEventListener(terminal, (event) => updateLiveJob(JSON.parse(event.data)));
+	}
 	source.addEventListener("log", (event) => {
 		const log = JSON.parse(event.data);
 		appendLiveLog(log.kind, log.message, log.at);
@@ -1108,8 +1137,38 @@ function connectJob(id) {
 
 function updateLiveJob(job) {
 	$("#liveStatus").textContent = job.status;
-	$("#liveStatus").className = `stamp ${job.status === "failed" ? "failed" : job.status === "completed" ? "completed" : "running"}`;
+	$("#liveStatus").className = `stamp ${job.status}`;
+	const cancelButton = $("#cancelScanButton");
+	if (cancelButton) cancelButton.hidden = !ACTIVE_STATUSES.has(job.status);
 	if (job.reportFile) appendLiveLog("status", `Report ready: ${job.reportFile}`);
+	// A terminal transition should repaint the operations feed (status, retry)
+	// and the dossier list (a new report may have been filed).
+	if (!ACTIVE_STATUSES.has(job.status)) {
+		refresh().catch(() => {});
+	}
+}
+
+/* ── Scan control (cancel / retry) ─────────────────────────────────────── */
+
+async function cancelJob(id) {
+	try {
+		await api(`/api/scans/${id}/cancel`, { method: "POST", body: "{}" });
+		appendLiveLog("status", "Cancel requested — waiting for the scan to stop.");
+	} catch (error) {
+		appendLiveLog("error", error.message);
+	}
+	await refresh();
+}
+
+async function retryJob(id) {
+	try {
+		const { job } = await api(`/api/scans/${id}/retry`, { method: "POST", body: "{}" });
+		document.querySelector('[data-view="scan"]')?.click();
+		connectJob(job.id);
+		await refresh();
+	} catch (error) {
+		appendLiveLog("error", error.message);
+	}
 }
 
 /* Live telemetry used to prepend a fresh node per SSE event — a burst of
@@ -1213,11 +1272,18 @@ document.addEventListener("click", (event) => {
 	if (viewButton) setView(viewButton.dataset.view);
 	const reportButton = event.target.closest("[data-open-report]");
 	if (reportButton) openReport(reportButton.dataset.openReport);
+	const cancelButton = event.target.closest("[data-cancel-job]");
+	if (cancelButton) cancelJob(cancelButton.dataset.cancelJob);
+	const retryButton = event.target.closest("[data-retry-job]");
+	if (retryButton) retryJob(retryButton.dataset.retryJob);
 });
 
 $("#scanForm").addEventListener("submit", submitScan);
 $("#refreshButton").addEventListener("click", refresh);
 $("#themeToggle").addEventListener("click", toggleTheme);
+$("#cancelScanButton").addEventListener("click", () => {
+	if (state.activeJobId) cancelJob(state.activeJobId);
+});
 /* Debounce search — each keystroke used to walk all reports and rebuild the
    list. 120ms is below perception but big enough to coalesce fast typing. */
 let searchTimer = 0;

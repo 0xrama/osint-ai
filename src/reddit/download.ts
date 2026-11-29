@@ -12,6 +12,7 @@
  *   - Respectful rate limiting
  */
 
+import { activeRunControl, combineSignals, sleepUnlessAborted, throwIfScanAborted } from "../runtime/run-control.ts";
 import * as fs from "node:fs/promises";
 import * as fsCallback from "node:fs";
 import * as path from "node:path";
@@ -62,15 +63,23 @@ interface DownloadStreamResult {
 // ── Helpers ───────────────────────────────────────────────────────────────
 
 async function fetchJSON(url: string): Promise<any> {
-	const res = await fetch(url, {
-		headers: { "User-Agent": UA },
-		signal: AbortSignal.timeout(60_000),
-	});
-	if (!res.ok) {
-		const text = await res.text().catch(() => "");
-		throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 200)}`);
+	// One page request = one outbound request against the scan budget.
+	const runControl = activeRunControl();
+	runControl?.acquireOutbound(url);
+	const combined = combineSignals(AbortSignal.timeout(60_000), runControl?.signal);
+	try {
+		const res = await fetch(url, {
+			headers: { "User-Agent": UA },
+			signal: combined.signal,
+		});
+		if (!res.ok) {
+			const text = await res.text().catch(() => "");
+			throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 200)}`);
+		}
+		return res.json();
+	} finally {
+		combined.dispose();
 	}
-	return res.json();
 }
 
 function toTimestamp(dateStr: string): number {
@@ -85,8 +94,10 @@ function formatBytes(bytes: number): string {
 	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** Backoff/pacing wait. Kept as a named helper only so every wait in this
+ *  module is abortable — a cancel must never sit out a 30–45s backoff. */
 function sleep(ms: number) {
-	return new Promise((r) => setTimeout(r, ms));
+	return sleepUnlessAborted(ms);
 }
 
 function sourceLabel(source: DownloadSource): string {
@@ -253,6 +264,8 @@ async function downloadStream(
 			data = await fetchJSON(url);
 			consecutiveErrors = 0;
 		} catch (err: any) {
+			// A scan abort must stop the download, not burn the retry budget.
+			throwIfScanAborted(err);
 			consecutiveErrors++;
 			if (consecutiveErrors >= maxConsecutiveErrors) {
 				failed = true;
@@ -421,7 +434,8 @@ async function downloadPullPushStream(
 		try {
 			data = await fetchJSON(url);
 			consecutiveErrors = 0;
-		} catch {
+		} catch (err) {
+			throwIfScanAborted(err);
 			consecutiveErrors++;
 			if (consecutiveErrors >= maxConsecutiveErrors) {
 				failed = true;

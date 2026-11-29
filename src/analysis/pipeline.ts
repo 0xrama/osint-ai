@@ -10,7 +10,7 @@
  * (reddit_search / web tools), which fetches history itself.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadJsonlFiles, downloadUser } from "../reddit/download.ts";
 import { runDeepAnalysis, formatDeepAnalysisReport } from "./deep-analysis.ts";
@@ -31,6 +31,8 @@ import { runExistenceProbes, renderExistenceProbeBlock, renderExistenceProbeCont
 import { runArchivePass, renderArchiveBlock, renderArchiveContextForPrompt, type ArchivePassResult } from "./archive-pass.ts";
 import { buildIdentityGraph, renderIdentityGraphBlock, renderIdentityGraphContextForPrompt, type IdentityGraph } from "./identity-graph.ts";
 import { mergeIdentifiersForDisplay, type IdentifierCollections, type AuditVerdict } from "./evidence.ts";
+import { CoverageLedger, coverageStatusFromAbort, coverageStatusFromChecks, renderCoverageBlock, type CoverageEntry } from "./coverage.ts";
+import { RunControl, runWithControl, ScanAbortedError, type AbortReason } from "../runtime/run-control.ts";
 import type { DirectIdentifiers } from "./extract.ts";
 import type { Candidate } from "../types.ts";
 
@@ -42,6 +44,9 @@ export interface AuditOptions {
 	twitter?: boolean;
 	dataDir: string;
 	candidate?: Candidate;
+	/** Scan-wide cancellation/deadline/budget control. Omit for an unlimited
+	 *  run (tests, library use). The web panel always supplies one. */
+	control?: RunControl;
 }
 
 export interface AuditResult {
@@ -66,6 +71,12 @@ export interface AuditResult {
 	verdict?: AuditVerdict;
 	/** The narrative "Executive Summary — Person Brief" paragraph, for quick display. */
 	brief?: string;
+	/** Non-fatal scan stop: deadline hit, budget exhausted, or operator
+	 *  cancel. Present means the report is PARTIAL — see `coverage`. */
+	aborted?: { reason: AbortReason; message: string };
+	/** Per-pass coverage: what was checked (and found nothing), what stopped
+	 *  early, and what was never checked. Always populated on the scan path. */
+	coverage?: CoverageEntry[];
 	/** Combined machine-readable shape for --json output. */
 	json?: any;
 }
@@ -79,6 +90,13 @@ function stripMarkdown(s: string): string {
 		.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
 		.replace(/\s+/g, " ")
 		.trim();
+}
+
+/** Classify a pass failure as remote push-back (429/rate-limit) rather than a
+ *  hard error, so the coverage table can say "rate-limited" honestly. */
+function isRateLimitError(err: unknown): boolean {
+	const msg = String((err as any)?.message ?? err ?? "");
+	return /\b429\b|rate.?limit|too many requests/i.test(msg);
 }
 
 /**
@@ -206,6 +224,17 @@ export interface AuditCallbacks {
 
 const REPORTS_DIR = join(import.meta.dir, "..", "..", "reports");
 
+/**
+ * Write a report atomically: full write to a sibling temp file, then rename
+ * over the target. A crash or cancel mid-write leaves the temp file behind,
+ * never a half-written report that the dashboard would list and parse.
+ */
+function writeFileAtomic(filepath: string, data: string): void {
+	const tmp = `${filepath}.tmp-${process.pid}-${crypto.randomUUID()}`;
+	writeFileSync(tmp, data);
+	renameSync(tmp, filepath); // atomic within the same directory (same fs)
+}
+
 /** Save a report to reports/ and return the filepath. */
 export function saveReport(username: string, content: string): string {
 	mkdirSync(REPORTS_DIR, { recursive: true });
@@ -216,7 +245,7 @@ export function saveReport(username: string, content: string): string {
 		`Generated: ${new Date().toISOString()}`,
 		"",
 	].join("\n");
-	writeFileSync(filepath, `${header}${content}\n`);
+	writeFileAtomic(filepath, `${header}${content}\n`);
 	return filepath;
 }
 
@@ -225,9 +254,18 @@ export function saveJsonReport(username: string, data: any): string {
 	mkdirSync(REPORTS_DIR, { recursive: true });
 	const ts = new Date().toISOString().replace(/[:.]/g, "-");
 	const filepath = join(REPORTS_DIR, `report_${username}_${ts}.json`);
-	writeFileSync(filepath, JSON.stringify(data, null, 2) + "\n");
+	writeFileAtomic(filepath, JSON.stringify(data, null, 2) + "\n");
 	return filepath;
 }
+
+/** Outcome of the corpus step, kept explicit so the coverage ledger can
+ *  distinguish "checked and found nothing" (empty) from "never got the data"
+ *  (failed) — both used to collapse to `null`. */
+type LocalDataResult =
+	| { kind: "ready"; posts: any[]; comments: any[]; outcome: "cached" | "downloaded" }
+	| { kind: "empty"; reason: string }
+	| { kind: "failed"; reason: string }
+	| { kind: "aborted"; reason: AbortReason };
 
 /** Ensure JSONL data exists for the user, downloading if necessary. */
 async function ensureLocalData(
@@ -235,7 +273,7 @@ async function ensureLocalData(
 	years: number,
 	dataDir: string,
 	onProgress?: (message: string) => void,
-): Promise<{ posts: any[]; comments: any[] } | null> {
+): Promise<LocalDataResult> {
 	const cutoffMs = Date.now() - years * 365.25 * 24 * 60 * 60 * 1000;
 	const cutoffSec = Math.floor(cutoffMs / 1000);
 	const cutoffDate = new Date(cutoffMs).toISOString().slice(0, 10);
@@ -251,7 +289,7 @@ async function ensureLocalData(
 
 	if (posts.length > 0 && comments.length > 0) {
 		onProgress?.(`[local] Found ${posts.length} posts, ${comments.length} comments since ${cutoffDate} in ${dataDir}`);
-		return { posts, comments };
+		return { kind: "ready", posts, comments, outcome: "cached" };
 	}
 
 	if (posts.length > 0 || comments.length > 0) {
@@ -276,18 +314,21 @@ async function ensureLocalData(
 			onProgress,
 		);
 	} catch (err: any) {
+		// A scan-level stop is not a download failure — surface it so the
+		// scan stops instead of falling back to the live agent.
+		if (err instanceof ScanAbortedError) throw err;
 		onProgress?.(`[local] Download failed: ${err.message}`);
-		return null;
+		return { kind: "failed", reason: err?.message ?? String(err) };
 	}
 
 	posts = await loadWindowed("posts");
 	comments = await loadWindowed("comments");
 	if (posts.length === 0 && comments.length === 0) {
 		onProgress?.(`[local] Download produced no data; falling back to live agent.`);
-		return null;
+		return { kind: "empty", reason: `no posts or comments available in the last ${years} year(s)` };
 	}
 	onProgress?.(`[local] Ready with ${posts.length} posts, ${comments.length} comments since ${cutoffDate}`);
-	return { posts, comments };
+	return { kind: "ready", posts, comments, outcome: "downloaded" };
 }
 
 /** Fallback path when no archive could be downloaded: live tool-driven agent. */
@@ -341,9 +382,88 @@ async function runLiveAgent(opts: AuditOptions, callbacks: AuditCallbacks, webCo
 
 /** Run the full audit. */
 export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {}): Promise<AuditResult> {
+	// Every network/LLM leaf obeys the control via AsyncLocalStorage; without
+	// one (tests, library use) the run is unlimited.
+	const control = opts.control ?? new RunControl();
+	try {
+		return await runWithControl(control, () => runAuditWithControl(opts, callbacks, control));
+	} finally {
+		control.dispose();
+	}
+}
+
+const SWEEP_LABEL = "Deterministic web sweep (search + scrape + bridges)";
+const DOWNLOAD_LABEL = "Reddit corpus download";
+const GITHUB_LABEL = "GitHub identity pass";
+const TWITTER_LABEL = "Twitter/X pass";
+const PROBES_LABEL = "Username existence probes";
+const ARCHIVE_LABEL = "Wayback archive pass";
+const TIMEZONE_LABEL = "Posting-time timezone fit";
+const DEEP_LABEL = "Deep analysis (sub-agents + findings + synthesis)";
+const LIVE_LABEL = "Live tool-driven agent (fallback)";
+const FINDINGS_LABEL = "Structured findings extraction";
+const LOOP_LABEL = "Alt-lead closure (Twitter follow-graph)";
+
+async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks, control: RunControl): Promise<AuditResult> {
 	const { username, years, web, twitter: useTwitter, dataDir, candidate } = opts;
 	const log = callbacks.onProgress ?? (() => {});
 	const status = callbacks.onStatus ?? (() => {});
+
+	// ── Scan-wide abort bookkeeping (cancel / deadline / budgets) ──
+	// A pass that hits a limit throws ScanAbortedError from some network/LLM
+	// leaf; the guard below records it in the coverage ledger, stops launching
+	// further passes, and lets the assembly step emit a PARTIAL report instead
+	// of failing the scan. That is the whole point: "not checked" must be
+	// visible in the report, not indistinguishable from "checked, found
+	// nothing".
+	const ledger = new CoverageLedger();
+	let aborted: { reason: AbortReason; message: string } | null = null;
+	const asAbort = (err: unknown): ScanAbortedError | null => {
+		if (err instanceof ScanAbortedError) return err;
+		// A raw AbortError from a killed fetch/CLI is also an abort when the
+		// control is stopped — per-item catches may swallow the typed error.
+		if (control.aborted) return new ScanAbortedError(control.abortReason ?? "cancelled");
+		return null;
+	};
+	const noteAbort = (err: ScanAbortedError): void => {
+		if (aborted) return;
+		aborted = { reason: err.reason, message: err.message };
+		status(`⏹ Scan stopped (${err.reason}): ${err.message}`);
+		log(`[scan] ${err.message} — skipping the remaining passes; the report marks them not checked.`);
+	};
+	const guard = async <T>(
+		pass: string,
+		label: string,
+		fn: () => Promise<T>,
+	): Promise<T | undefined> => {
+		if (aborted) {
+			ledger.notChecked(pass, label, `scan already stopped (${aborted.reason})`);
+			return undefined;
+		}
+		try {
+			const out = await fn();
+			// A pass whose internal catches swallowed the abort can "return"
+			// nullish after the scan died. A real result is kept (its work
+			// completed); a nullish one is the abort wearing a disguise.
+			if (out === undefined || out === null) {
+				const late = asAbort(null);
+				if (late) {
+					noteAbort(late);
+					ledger.record(pass, label, coverageStatusFromAbort(late.reason), late.message);
+					return undefined;
+				}
+			}
+			return out;
+		} catch (err) {
+			const abort = asAbort(err);
+			if (abort) {
+				noteAbort(abort);
+				ledger.record(pass, label, coverageStatusFromAbort(abort.reason), abort.message);
+				return undefined;
+			}
+			throw err;
+		}
+	};
 
 	let content = "";
 	let toolCalls = 0;
@@ -355,6 +475,9 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	let corpusIdentifiers: DirectIdentifiers = { emails: [], socialHandles: [] };
 	let modelMentionedIdentifiers: DirectIdentifiers = { emails: [], socialHandles: [] };
 	let ranDeep = false;
+	// True once deep analysis or the live agent produced a narrative. A partial
+	// report with no narrative must lead with the partial-scan banner.
+	let analysisRan = false;
 	let structured: StructuredFindings | undefined;
 	// Twitter alt-account candidates (e.g. 0xfixture from fixturenew's following list)
 	// are the next hop in the alias graph. They feed the ranker even when the
@@ -381,23 +504,47 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	if (web && sweepCapable()) {
 		status(`🔎 Deterministic web sweep for u/${username}...`);
 		log(`\n🔎 Deterministic web sweep for u/${username}`);
-		try {
-			webSweep = await runDeterministicWebSweep(username, (msg) => { status(msg); log(msg); });
-			if (webSweep) {
-				log(`[web-sweep] ${webSweep.identifiers.emails.length} email(s), ${webSweep.identifiers.socialHandles.length} handle(s), ${Object.keys(webSweep.bridgeEvidence ?? {}).length} bridge lead(s) captured as ground truth.`);
+		webSweep = await guard("sweep", SWEEP_LABEL, async () => {
+			try {
+				const result = await runDeterministicWebSweep(username, (msg) => { status(msg); log(msg); });
+				if (result) {
+					log(`[web-sweep] ${result.identifiers.emails.length} email(s), ${result.identifiers.socialHandles.length} handle(s), ${Object.keys(result.bridgeEvidence ?? {}).length} bridge lead(s) captured as ground truth.`);
+				}
+				const found = result
+					? result.identifiers.emails.length +
+						result.identifiers.socialHandles.length +
+						Object.keys(result.bridgeEvidence ?? {}).length
+					: 0;
+				ledger.record(
+					"sweep",
+					SWEEP_LABEL,
+					found > 0 ? "completed" : "checked-empty",
+					result
+						? `${result.queries.length} queries · ${result.searchResultCount} search result(s) · ${result.candidates.length} page(s) scraped`
+						: "no result",
+				);
+				return result;
+			} catch (err: any) {
+				const abort = asAbort(err);
+				if (abort) throw abort;
+				log(`[web-sweep] Failed (continuing without ground-truth leads): ${err?.message ?? err}`);
+				ledger.record("sweep", SWEEP_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
+				return undefined;
 			}
-		} catch (err: any) {
-			log(`[web-sweep] Failed (continuing without ground-truth leads): ${err?.message ?? err}`);
-		}
+		});
+	} else {
+		ledger.record("sweep", SWEEP_LABEL, "skipped", web ? "Firecrawl not configured" : "web toggle off");
 	}
 
 	// The corpus download depends on NOTHING in the web phase (username + years
 	// + dataDir only), so it starts here and is awaited where the analysis
 	// needs it. Serializing it after every web pass put a 10s-to-minutes
 	// download on the critical path for no reason.
-	const localPromise = ensureLocalData(username, years, dataDir, log).catch((err: any) => {
+	const localPromise: Promise<LocalDataResult> = ensureLocalData(username, years, dataDir, log).catch((err: any) => {
+		const abort = asAbort(err);
+		if (abort) return { kind: "aborted" as const, reason: abort.reason };
 		log(`[download] Failed (will fall back to the live agent): ${err?.message ?? err}`);
-		return null;
+		return { kind: "failed" as const, reason: err?.message ?? String(err) };
 	});
 
 	/** Handles the deterministic passes should probe: bridge owners (the CURRENT
@@ -414,7 +561,10 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	/** GitHub REST pass. Depends only on the audited username + sweep output,
 	 *  NOT on Firecrawl — runs even if the sweep failed. */
 	const githubPhase = async (): Promise<string> => {
-		if (!web) return "";
+		if (!web) {
+			ledger.record("github", GITHUB_LABEL, "skipped", "web toggle off");
+			return "";
+		}
 		try {
 			// Bridge owner handles (the CURRENT identity from stale cross-references,
 			// e.g. fixturenew when the audited user is fixtureveil) are the highest-priority
@@ -423,11 +573,22 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 			const seeds = [username, ...topTierHandles()];
 			status(`🐙 GitHub identity pass over ${seeds.length} handle(s)...`);
 			gitHub = await runGitHubPass(seeds, {}, (msg) => { status(msg); log(msg); });
+			ledger.record(
+				"github",
+				GITHUB_LABEL,
+				gitHub.rateLimited ? "rate-limited" : gitHub.identities.length > 0 ? "completed" : "checked-empty",
+				gitHub.rateLimited
+					? `stopped early (GitHub rate limit) after ${gitHub.queried.length} profile(s); set GITHUB_TOKEN to raise the cap`
+					: `${gitHub.queried.length} login(s) probed, ${gitHub.identities.length} identity(ies)`,
+			);
 			const ctx = renderGitHubContextForPrompt(gitHub, username);
 			if (ctx) log(`[github-pass] Injecting ${gitHub.identities.length} GitHub identit(ies) into analysis as ground truth.`);
 			return ctx;
 		} catch (err: any) {
+			const abort = asAbort(err);
+			if (abort) throw abort;
 			log(`[github-pass] Failed (continuing without GitHub leads): ${err?.message ?? err}`);
+			ledger.record("github", GITHUB_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
 			return "";
 		}
 	};
@@ -435,11 +596,15 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	/** Opt-in twitter-cli pass. Read-only by construction (the CLI wrapper
 	 *  rejects every mutating subcommand). */
 	const twitterPhase = async (): Promise<string> => {
-		if (!useTwitter) return "";
+		if (!useTwitter) {
+			ledger.record("twitter", TWITTER_LABEL, "skipped", "twitter toggle off");
+			return "";
+		}
 		try {
 			status(`🐦 Checking twitter-cli availability...`);
 			if (!(await twitterAvailable())) {
 				log(`[twitter-pass] twitter-cli unavailable or unauthenticated — skipping. Install it (uv tool install twitter-cli) and log in with the burner account (TWITTER_AUTH_TOKEN/TWITTER_CT0 env vars or browser cookies).`);
+				ledger.record("twitter", TWITTER_LABEL, "skipped", "twitter-cli unavailable or unauthenticated");
 				return "";
 			}
 			const twSeeds = [username, ...topTierHandles()];
@@ -453,11 +618,22 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 				},
 				(msg) => { status(msg); log(msg); },
 			);
+			const profiles = twitter.results.filter((r) => r.profile).length;
+			const alts = twitter.results.reduce((n, r) => n + r.altCandidates.length, 0);
+			ledger.record(
+				"twitter",
+				TWITTER_LABEL,
+				profiles > 0 ? "completed" : "checked-empty",
+				`${twitter.results.length} handle(s) read, ${profiles} profile(s), ${alts} alt candidate(s)`,
+			);
 			const ctx = renderTwitterContextForPrompt(twitter);
-			if (ctx) log(`[twitter-pass] Injecting ${twitter.results.filter((r) => r.profile).length} profile(s) + ${twitter.results.reduce((n, r) => n + r.altCandidates.length, 0)} alt candidate(s) into analysis as ground truth.`);
+			if (ctx) log(`[twitter-pass] Injecting ${profiles} profile(s) + ${alts} alt candidate(s) into analysis as ground truth.`);
 			return ctx;
 		} catch (err: any) {
+			const abort = asAbort(err);
+			if (abort) throw abort;
 			log(`[twitter-pass] Failed (continuing without Twitter leads): ${err?.message ?? err}`);
+			ledger.record("twitter", TWITTER_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
 			return "";
 		}
 	};
@@ -465,7 +641,11 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	/** Existence probes + Wayback archive pass. Both are LEADS (existence ≠ same
 	 *  person), injected as context and rendered as report blocks. */
 	const probePhase = async (): Promise<{ probes: string; archive: string }> => {
-		if (!web) return { probes: "", archive: "" };
+		if (!web) {
+			ledger.record("probes", PROBES_LABEL, "skipped", "web toggle off");
+			ledger.record("archive", ARCHIVE_LABEL, "skipped", "web toggle off");
+			return { probes: "", archive: "" };
+		}
 		const probeSeeds = topTierHandles();
 		const subjectCreatedUtc = webSweep?.redditProfile?.createdUtc;
 		let probes = "";
@@ -474,20 +654,65 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 			status(`📡 Username existence probes over ${Math.min(3, probeSeeds.length)} handle(s)...`);
 			existenceProbes = await runExistenceProbes(probeSeeds, {}, (msg) => { status(msg); log(msg); });
 			const hits = existenceProbes.probes.filter((p) => p.outcome === "exists").length;
+			const absent = existenceProbes.probes.filter((p) => p.outcome === "absent").length;
+			const unknown = existenceProbes.probes.filter((p) => p.outcome === "unknown").length;
+			// "absent" is a CONCLUSION (the probe answered); "unknown" is not — a
+			// bot wall, a 5xx or a network error. A pass where every probe was
+			// unknown is an outage, not a clean result, so it must not read as
+			// "checked — nothing found" (see coverageStatusFromChecks).
+			ledger.record(
+				"probes",
+				PROBES_LABEL,
+				coverageStatusFromChecks({
+					attempted: existenceProbes.probes.length,
+					unanswered: unknown,
+					found: hits,
+				}),
+				`${hits} exists / ${absent} absent / ${unknown} unknown across ${existenceProbes.probes.length} probe(s)`,
+			);
 			if (hits > 0) log(`[probes] ${hits} profile(s) exist for probed handles.`);
+			if (unknown > 0) log(`[probes] ${unknown} probe(s) were inconclusive (network/HTTP error, bot wall, redirect).`);
 			probes = renderExistenceProbeContextForPrompt(existenceProbes) ?? "";
 		} catch (err: any) {
+			const abort = asAbort(err);
+			if (abort) {
+				// The archive pass never got its turn — say so explicitly.
+				ledger.notChecked("archive", ARCHIVE_LABEL, `scan stopped (${abort.reason}) before this pass`);
+				throw abort;
+			}
 			log(`[probes] Existence probes failed (continuing): ${err?.message ?? err}`);
+			ledger.record("probes", PROBES_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
 		}
 		try {
 			status(`🕰️ Wayback archive pass over top handle(s)...`);
 			archivePass = await runArchivePass(probeSeeds, {}, (msg) => { status(msg); log(msg); });
+			// A CDX query that errored says nothing about whether the URL was
+			// archived — it is an UNCHECKED URL, not an empty one. Only a run whose
+			// queries were all answered may claim checked-empty.
+			const unansweredQueries = archivePass.queriesAttempted - archivePass.queriesSucceeded;
+			ledger.record(
+				"archive",
+				ARCHIVE_LABEL,
+				coverageStatusFromChecks({
+					attempted: archivePass.queriesAttempted,
+					unanswered: unansweredQueries,
+					found: archivePass.snapshots.length,
+				}),
+				`${archivePass.snapshots.length} archived profile URL(s) with 200-status captures · ` +
+					`${archivePass.queriesSucceeded}/${archivePass.queriesAttempted} CDX queries answered`,
+			);
 			if (archivePass.snapshots.length > 0) {
 				log(`[archive] ${archivePass.snapshots.length} archived profile URL(s) found.`);
 				archive = renderArchiveContextForPrompt(archivePass, subjectCreatedUtc) ?? "";
 			}
+			if (unansweredQueries > 0) {
+				log(`[archive] ${unansweredQueries} of ${archivePass.queriesAttempted} CDX queries failed — those URLs are unchecked, not empty.`);
+			}
 		} catch (err: any) {
+			const abort = asAbort(err);
+			if (abort) throw abort;
 			log(`[archive] Archive pass failed (continuing): ${err?.message ?? err}`);
+			ledger.record("archive", ARCHIVE_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
 		}
 		return { probes, archive };
 	};
@@ -505,10 +730,12 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	// That is the price of overlapping the two most expensive passes; the
 	// alternate (probes after the Twitter closure) put 75 serial probes back on
 	// the critical path.
+	// Each phase is individually guarded so a scan-wide stop is recorded per
+	// pass instead of racing through Promise.all as a generic rejection.
 	const [ghCtxText, twCtxText, probeCtx] = await Promise.all([
-		githubPhase(),
-		twitterPhase(),
-		probePhase(),
+		guard("github", GITHUB_LABEL, githubPhase),
+		guard("twitter", TWITTER_LABEL, twitterPhase),
+		guard("probes", PROBES_LABEL, probePhase),
 	]);
 	// The alt-lead closure below can add GitHub identities; their context block
 	// is kept separately and appended in the same slot at assembly time.
@@ -519,13 +746,14 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	// following list) are the next hop in the alias graph. Feed them back
 	// through the deterministic passes so the chase doesn't stop at "promising
 	// lead" and rely on the LLM to pick it up.
-	if (twitter && twitter.results.length > 0) {
+	if (twitter && twitter.results.length > 0 && !aborted) {
 		altLeadHandles = [...new Set(
 			twitter.results.flatMap((r) => r.altCandidates.map((a) => a.profile.screenName)),
 		)].filter((h) => !h.toLowerCase().startsWith("@"));
 
 		if (altLeadHandles.length > 0) {
 			log(`[loop] Alt-lead handles from Twitter follow-graph: [${altLeadHandles.join(", ")}]`);
+			let loopLeads = 0;
 
 			// GitHub: probe the alt leads for real-name / commit-email leaks.
 			try {
@@ -533,9 +761,12 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 				if (extraGh.identities.length > 0) {
 					gitHub = mergeGitHubPass(gitHub, extraGh);
 					ghCtxExtra = renderGitHubContextForPrompt(extraGh, username);
+					loopLeads += extraGh.identities.length;
 					log(`[loop] GitHub pass over alt leads found ${extraGh.identities.length} identit(ies).`);
 				}
 			} catch (err: any) {
+				const abort = asAbort(err);
+				if (abort) throw abort;
 				log(`[loop] Alt-lead GitHub pass failed (continuing): ${err?.message ?? err}`);
 			}
 
@@ -543,14 +774,24 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 			// merge the identifiers/bridges back into the primary sweep.
 			if (web && sweepCapable()) {
 				for (const lead of altLeadHandles) {
+					if (aborted) break;
 					try {
 						const extraSweep = await runDeterministicWebSweep(lead, (msg) => { status(msg); log(msg); }, { maxRounds: 1 });
 						webSweep = webSweep ? mergeWebSweep(webSweep, extraSweep) : extraSweep;
+						loopLeads += extraSweep ? extraSweep.identifiers.emails.length + extraSweep.identifiers.socialHandles.length : 0;
 					} catch (err: any) {
+						const abort = asAbort(err);
+						if (abort) throw abort;
 						log(`[loop] Alt-lead web sweep failed for ${lead} (continuing): ${err?.message ?? err}`);
 					}
 				}
 			}
+			ledger.record(
+				"loop",
+				LOOP_LABEL,
+				loopLeads > 0 ? "completed" : "checked-empty",
+				`${altLeadHandles.length} alt-lead handle(s) re-probed, ${loopLeads} new lead(s)`,
+			);
 		}
 	}
 
@@ -577,8 +818,8 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 		ghCtxText,
 		ghCtxExtra,
 		twCtxText,
-		probeCtx.probes,
-		probeCtx.archive,
+		probeCtx?.probes ?? "",
+		probeCtx?.archive ?? "",
 		graphCtxText,
 	].filter(Boolean).join("\n");
 
@@ -598,7 +839,17 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	}
 
 	status(`Preparing deep scan for u/${username}...`);
-	const local = await localPromise;
+	const localResult = await guard("download", DOWNLOAD_LABEL, async () => {
+		const res = await localPromise;
+		if (res.kind === "aborted") throw new ScanAbortedError(res.reason);
+		if (res.kind === "ready") {
+			ledger.record("download", DOWNLOAD_LABEL, "completed", `${res.posts.length} posts, ${res.comments.length} comments (${res.outcome})`);
+		} else {
+			ledger.record("download", DOWNLOAD_LABEL, res.kind === "empty" ? "checked-empty" : "failed", res.reason);
+		}
+		return res;
+	});
+	const local = localResult && localResult.kind === "ready" ? localResult : null;
 
 	// ── Deterministic posting-time timezone estimate (needs the corpus) ──
 	// Sleep-window fit over created_utc: the UTC offset whose local 01:00–07:00
@@ -618,40 +869,95 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 				webContextText = `${webContextText}\n${renderTimezoneContextForPrompt(timezone)}\n`;
 			}
 		}
+		ledger.record(
+			"timezone",
+			TIMEZONE_LABEL,
+			timezone ? "completed" : "checked-empty",
+			timezone
+				? `${timezone.label} (confidence ${timezone.confidence}, ${timezone.postCount} item(s))`
+				: "insufficient posting-time data for a sleep-window fit",
+		);
+	} else {
+		ledger.record("timezone", TIMEZONE_LABEL, "skipped", "no corpus available");
 	}
 
-	if (local) {
-		log(`\n🔬 Multi-Agent Deep Analysis: ${local.posts.length} posts + ${local.comments.length} comments\n`);
-		const result = await runDeepAnalysis(username, local.posts, local.comments, candidate, (msg) => {
-			status(msg);
-			log(msg);
-		}, {
-			web: opts.web,
-			webContextText,
-			subAgentLeadsText,
-			// Ground-truth handles from the deterministic passes feed the relevance
-			// ranker — items mentioning these survive the per-domain cap.
-			knownHandles: [
-				...(webSweep?.bridgeOwnerHandles ?? []),
-				...(webSweep?.identifiers.socialHandles ?? []).map((h) => h.handle),
-				...(gitHub?.identities ?? []).map((i) => i.login),
-				...altLeadHandles,
-			],
+	if (aborted) {
+		log(`[scan] Skipping analysis — scan stopped (${aborted.reason}).`);
+		ledger.notChecked("deep", DEEP_LABEL, `scan stopped (${aborted.reason}) before analysis`);
+		ledger.notChecked("live", LIVE_LABEL, `scan stopped (${aborted.reason}) before analysis`);
+		ledger.record("findings", FINDINGS_LABEL, "not-checked", `scan stopped (${aborted.reason}) before analysis`);
+	} else if (local) {
+		const deep = await guard("deep", DEEP_LABEL, async () => {
+			log(`\n🔬 Multi-Agent Deep Analysis: ${local.posts.length} posts + ${local.comments.length} comments\n`);
+			const result = await runDeepAnalysis(username, local.posts, local.comments, candidate, (msg) => {
+				status(msg);
+				log(msg);
+			}, {
+				web: opts.web,
+				webContextText,
+				subAgentLeadsText,
+				// Ground-truth handles from the deterministic passes feed the relevance
+				// ranker — items mentioning these survive the per-domain cap.
+				knownHandles: [
+					...(webSweep?.bridgeOwnerHandles ?? []),
+					...(webSweep?.identifiers.socialHandles ?? []).map((h) => h.handle),
+					...(gitHub?.identities ?? []).map((i) => i.login),
+					...altLeadHandles,
+				],
+			});
+			ledger.record(
+				"deep",
+				DEEP_LABEL,
+				"completed",
+				`${result.subAgentResults.length} sub-agent(s), ${(result.stats.total_duration_ms / 1000).toFixed(1)}s`,
+			);
+			ledger.record("live", LIVE_LABEL, "skipped", "corpus path used");
+			ledger.record("findings", FINDINGS_LABEL, "skipped", "runs inside deep analysis");
+			return result;
 		});
-		content = formatDeepAnalysisReport(result);
-		toolCalls = 0;
-		iterations = result.subAgentResults.length;
-		corpusIdentifiers = result.directIdentifiers;
-		modelMentionedIdentifiers = result.modelMentionedIdentifiers;
-		ranDeep = true;
-		structured = result.structured;
-		log(`\n📄 Deep analysis complete — ${result.subAgentResults.length} sub-agents in ${(result.stats.total_duration_ms / 1000).toFixed(1)}s`);
+		if (deep) {
+			content = formatDeepAnalysisReport(deep);
+			analysisRan = true;
+			toolCalls = 0;
+			iterations = deep.subAgentResults.length;
+			corpusIdentifiers = deep.directIdentifiers;
+			modelMentionedIdentifiers = deep.modelMentionedIdentifiers;
+			ranDeep = true;
+			structured = deep.structured;
+			log(`\n📄 Deep analysis complete — ${deep.subAgentResults.length} sub-agents in ${(deep.stats.total_duration_ms / 1000).toFixed(1)}s`);
+		} else {
+			ledger.record("live", LIVE_LABEL, "not-checked", `deep analysis stopped early (${aborted?.reason ?? "aborted"})`);
+			ledger.record("findings", FINDINGS_LABEL, "not-checked", `deep analysis stopped early (${aborted?.reason ?? "aborted"})`);
+		}
 	} else {
-		log(`[deep] No local data; falling back to live agent scan...`);
-		const live = await runLiveAgent(opts, callbacks, webContextText);
-		content = live.content;
-		toolCalls = live.toolCalls;
-		iterations = live.iterations;
+		const live = await guard("live", LIVE_LABEL, async () => {
+			log(`[deep] No local data; falling back to live agent scan...`);
+			const result = await runLiveAgent(opts, callbacks, webContextText);
+			ledger.record("live", LIVE_LABEL, "completed", `${result.iterations} iteration(s), ${result.toolCalls} tool call(s)`);
+			ledger.record("deep", DEEP_LABEL, "skipped", "no corpus — live agent used");
+			return result;
+		});
+		if (live) {
+			content = live.content;
+			analysisRan = true;
+			toolCalls = live.toolCalls;
+			iterations = live.iterations;
+		}
+	}
+
+	// Deep analysis owns corpus identifier extraction on the happy path. On a
+	// partial scan (analysis never ran) the corpus is still in hand and the
+	// regex extraction is budget-independent — run it so the partial report
+	// still carries the deterministic corpus leaks.
+	if (!ranDeep && local) {
+		corpusIdentifiers = extractDirectIdentifiers(
+			[
+				...local.posts.map((p: any) => `${p?.title ?? ""} ${p?.selftext ?? ""}`),
+				...local.comments.map((c: any) => c?.body ?? ""),
+			],
+			username,
+		);
+		log(`[extract] Partial scan corpus: ${corpusIdentifiers.emails.length} email(s), ${corpusIdentifiers.socialHandles.length} handle(s).`);
 	}
 
 	// ── Identifier collections, kept strictly separated by source domain ──
@@ -678,14 +984,29 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 	if (!ranDeep) {
 		modelMentionedIdentifiers = extractDirectIdentifiers([content], username);
 		identifierCollections.modelMentioned = modelMentionedIdentifiers;
-		if (!structured) {
+		if (!structured && !aborted) {
 			try {
 				structured = await extractStructuredFindings(content, corpusIdentifiers, username, log);
 				structured = validateStructuredFindings(structured); // shape-only — no corpus in standard path
 				if (structured) content = `${content}\n\n---\n${renderStructuredFindings(structured)}`;
+				ledger.record(
+					"findings",
+					FINDINGS_LABEL,
+					structured ? "completed" : "checked-empty",
+					structured ? `${structured.findings.length} finding(s)` : "no structured findings produced",
+				);
 			} catch (err: any) {
-				log(`[findings] Structured extraction failed: ${err?.message ?? err}`);
+				const abort = asAbort(err);
+				if (abort) {
+					noteAbort(abort);
+					ledger.record("findings", FINDINGS_LABEL, coverageStatusFromAbort(abort.reason), abort.message);
+				} else {
+					log(`[findings] Structured extraction failed: ${err?.message ?? err}`);
+					ledger.record("findings", FINDINGS_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
+				}
 			}
+		} else if (!structured) {
+			ledger.record("findings", FINDINGS_LABEL, "not-checked", `scan stopped (${aborted?.reason ?? "aborted"}) before findings`);
 		}
 		// Render deterministic corpus identifiers + model-mentioned identifiers
 		// (deduped against the FULL deterministic set, so a value confirmed by
@@ -795,6 +1116,40 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 
 	if (graphBlock) content = `${content}\n\n---\n${graphBlock}`;
 
+	// Late abort sweep-up: a pass can swallow the typed error internally (the
+	// findings repair loop degrades instead of throwing) while the control is
+	// stopped. The job must still be reported as limited, not complete.
+	if (!aborted && control.aborted) {
+		const reason = control.abortReason ?? "cancelled";
+		aborted = { reason, message: new ScanAbortedError(reason).message };
+	}
+
+	// If the scan stopped before any analysis ran, there is no narrative — the
+	// deterministic blocks may still be present, but the report must LEAD with
+	// why it is partial. Never file a dossier without saying what is missing.
+	if (aborted && !analysisRan) {
+		const banner = [
+			"## ⚠️ Partial Scan — Analysis Did Not Run",
+			"",
+			`This scan was stopped before the analysis phase (${aborted.reason}): ${aborted.message}`,
+			"",
+			"The deterministic blocks below are everything that completed. The",
+			"**Scan Coverage** table at the end states exactly which passes were",
+			"checked, which found nothing, and which were never run.",
+			"",
+			"Re-run the scan (the console offers a retry) to complete the missing passes.",
+			"",
+		].join("\n");
+		content = content.trim() ? `${banner}\n---\n${content}` : banner;
+	}
+
+	// Coverage table: the report's honest statement of what this run covered.
+	// Appended last so it is the closing word on the dossier, and duplicated in
+	// the JSON so the console can surface "not checked" without parsing markdown.
+	const coverage = ledger.list();
+	const coverageBlock = renderCoverageBlock(coverage);
+	if (coverageBlock) content = `${content}\n\n---\n${coverageBlock}`;
+
 	const json = {
 		username,
 		mode: ranDeep ? `deep:${years}yr` : "live-fallback",
@@ -812,6 +1167,16 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 		structured,
 		corroboration,
 		verdict: corroboration?.verdict,
+		aborted: aborted ?? null,
+		coverage,
+		scan: {
+			limits: {
+				deadlineMs: control.deadlineMs,
+				maxOutboundRequests: control.maxOutboundRequests,
+				maxLlmCalls: control.maxLlmCalls,
+			},
+			usage: control.usage(),
+		},
 		content,
 	};
 
@@ -827,6 +1192,8 @@ export async function runAudit(opts: AuditOptions, callbacks: AuditCallbacks = {
 		structured,
 		corroboration,
 		verdict: corroboration?.verdict,
+		aborted: aborted ?? undefined,
+		coverage,
 		brief,
 		json,
 	};
