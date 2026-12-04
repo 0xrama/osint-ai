@@ -170,167 +170,78 @@ async function resolveEntityInfoWithFallback(
 
 // ── Download stream ──────────────────────────────────────────────────────
 
-async function downloadStream(
-	entity: EntityInfo,
-	dataType: "posts" | "comments",
-	startMs: number,
-	endMs: number | null,
-	outputDir: string,
-	maxFileSize: number,
-	maxTotalSize: number,
-	resume: boolean,
-	onProgress: (p: DownloadProgress) => void,
-): Promise<DownloadStreamResult> {
-	const prefix = entity.type === "author" ? "u_" : "r_";
-	const safeName = entity.name.replace(/[^a-zA-Z0-9_-]/g, "_");
-	const baseName = `${prefix}${safeName}_${dataType}`;
-
-	await fs.mkdir(outputDir, { recursive: true }).catch(() => {});
-
-	const existingFiles: string[] = [];
-	if (resume) {
-		const dir = await fs.readdir(outputDir).catch(() => []);
-		for (const f of dir) {
-			if (f.startsWith(baseName) && f.endsWith(".jsonl")) existingFiles.push(f);
-		}
-		existingFiles.sort();
-	}
-
-	let currentTimestamp = startMs;
-	let currentFileIndex = 0;
-	let totalBytes = 0;
-	let totalItems = 0;
-	let currentFileStream: WriteStream | null = null;
-	let currentFilePath = "";
-	let currentFileBytes = 0;
-
-	if (resume && existingFiles.length > 0) {
-		const lastFile = existingFiles[existingFiles.length - 1];
-		const lastFilePath = path.join(outputDir, lastFile);
-		const lastFileSize = (await fs.stat(lastFilePath).catch(() => ({ size: 0 }))).size;
-
-		try {
-			const content = await fs.readFile(lastFilePath, "utf-8");
-			const lines = content.trim().split("\n").filter(Boolean);
-			if (lines.length > 0) {
-				const lastLine = JSON.parse(lines[lines.length - 1]);
-				const lastTs = lastLine.created_utc;
-				if (lastTs) {
-					currentTimestamp = Math.max(currentTimestamp, lastTs * 1000 + 1000);
-					currentFileIndex = existingFiles.length - 1;
-					currentFileBytes = lastFileSize;
-					totalBytes = lastFileSize;
-					totalItems = lines.length;
-					currentFilePath = lastFilePath;
-
-					if (lastFileSize >= maxFileSize * 1024 * 1024) {
-						currentFileIndex = existingFiles.length;
-						currentFileBytes = 0;
-						currentFilePath = "";
-					} else {
-						currentFileStream = createWriteStream(lastFilePath, { flags: "a" });
-					}
-				}
-			}
-		} catch {
-			currentTimestamp = startMs;
-			currentFileIndex = 0;
-			totalBytes = 0;
-			totalItems = 0;
-		}
-	}
-
-	let consecutiveErrors = 0;
-	let failed = false;
-	const maxConsecutiveErrors = 3;
-
-	while (true) {
-		if (totalBytes >= maxTotalSize * 1024 * 1024) break;
-
-		if (!currentFileStream) {
-			currentFileIndex++;
-			currentFileBytes = 0;
-			currentFilePath = path.join(outputDir, `${baseName}_part${String(currentFileIndex).padStart(2, "0")}.jsonl`);
-			const exists = await fs.access(currentFilePath).then(() => true).catch(() => false);
-			currentFileStream = createWriteStream(currentFilePath, { flags: exists ? "a" : "w" });
-		}
-
-		let url = `${ARCTIC}/api/${dataType}/search?${entity.type}=${encodeURIComponent(entity.name)}`;
-		url += `&limit=auto&sort=asc&after=${Math.floor(currentTimestamp / 1000)}&meta-app=download-tool`;
-		if (endMs) url += `&before=${Math.floor(endMs / 1000)}`;
-
-		let data: any;
-		try {
-			data = await fetchJSON(url);
-			consecutiveErrors = 0;
-		} catch (err: any) {
-			// A scan abort must stop the download, not burn the retry budget.
-			throwIfScanAborted(err);
-			consecutiveErrors++;
-			if (consecutiveErrors >= maxConsecutiveErrors) {
-				failed = true;
-				break;
-			}
-			await sleep(Math.min(2000 * Math.pow(2, consecutiveErrors), 30_000));
-			continue;
-		}
-
-		const items: any[] = data?.data ?? [];
-		if (items.length === 0) break;
-
-		const lines = items.map((item: any) => JSON.stringify(item)).join("\n") + "\n";
-		const encoded = new TextEncoder().encode(lines);
-		currentFileStream.write(encoded);
-		currentFileBytes += encoded.length;
-		totalBytes += encoded.length;
-		totalItems += items.length;
-
-		onProgress({
-			type: dataType,
-			itemsDownloaded: totalItems,
-			currentFile: path.basename(currentFilePath),
-			currentFileSize: currentFileBytes,
-			totalSize: totalBytes,
-			currentTimestamp: items[items.length - 1]?.created_utc ?? 0,
-			isDone: false,
-		});
-
-		if (currentFileBytes >= maxFileSize * 1024 * 1024) {
-			await new Promise<void>((resolve) => currentFileStream!.end(resolve));
-			currentFileStream = null;
-		}
-
-		const lastItem = items[items.length - 1];
-		let nextTs: number;
-		if (lastItem?.created_utc) {
-			nextTs = lastItem.created_utc * 1000;
-			if (nextTs <= currentTimestamp) nextTs = currentTimestamp + 1;
-		} else {
-			nextTs = currentTimestamp + 1000;
-		}
-		currentTimestamp = nextTs;
-
-		if (items.length >= 50) await sleep(200 + Math.random() * 300);
-	}
-
-	if (currentFileStream) {
-		await new Promise<void>((resolve) => currentFileStream.end(resolve));
-	}
-
-	onProgress({
-		type: dataType,
-		itemsDownloaded: totalItems,
-		currentFile: path.basename(currentFilePath),
-		currentFileSize: currentFileBytes,
-		totalSize: totalBytes,
-		currentTimestamp: 0,
-		isDone: true,
-	});
-
-	return { itemsDownloaded: totalItems, totalSize: totalBytes, failed };
+/**
+ * Per-archive behavior for downloadStreamImpl(): URL shape, item filtering,
+ * pacing, and error tolerance. The two providers differ in exactly these
+ * knobs; everything else (part-file rotation, resume, retry budget, progress
+ * reporting) is shared machinery.
+ */
+interface StreamProvider {
+	/** Full search URL for one page starting at `afterSec` (bounded by `beforeSec`). */
+	buildUrl(entity: EntityInfo, dataType: "posts" | "comments", afterSec: number, beforeSec: number | null): string;
+	/** Split one response into the raw page and the items that should be written. */
+	extractItems(
+		data: any,
+		ctx: { seenIds: Set<string>; startMs: number; endMs: number | null },
+	): { raw: any[]; write: any[] };
+	maxConsecutiveErrors: number;
+	backoffMs(consecutive: number): number;
+	/** Pacing after a page: "stop" ends the stream, a number sleeps that long, 0 continues. */
+	pace(rawCount: number): "stop" | number;
+	/** Collect every id from resume lines (PullPush needs them to dedup overlapping pages). */
+	resumeCollectIds?: boolean;
 }
 
-async function downloadPullPushStream(
+const arcticStreamProvider: StreamProvider = {
+	buildUrl: (entity, dataType, afterSec, beforeSec) => {
+		let url = `${ARCTIC}/api/${dataType}/search?${entity.type}=${encodeURIComponent(entity.name)}`;
+		url += `&limit=auto&sort=asc&after=${afterSec}&meta-app=download-tool`;
+		if (beforeSec !== null) url += `&before=${beforeSec}`;
+		return url;
+	},
+	extractItems: (data) => {
+		const raw: any[] = data?.data ?? [];
+		return { raw, write: raw };
+	},
+	maxConsecutiveErrors: 3,
+	backoffMs: (n) => Math.min(2000 * Math.pow(2, n), 30_000),
+	pace: (rawCount) => (rawCount >= 50 ? 200 + Math.random() * 300 : 0),
+};
+
+const pullpushStreamProvider: StreamProvider = {
+	buildUrl: (entity, dataType, afterSec, beforeSec) => {
+		const pullpushType = dataType === "posts" ? "submission" : "comment";
+		let url = `${PULLPUSH}/reddit/search/${pullpushType}/?${entity.type}=${encodeURIComponent(entity.name)}`;
+		url += `&size=100&sort=asc&sort_type=created_utc&after=${afterSec}`;
+		if (beforeSec !== null) url += `&before=${beforeSec}`;
+		return url;
+	},
+	extractItems: (data, { seenIds, startMs, endMs }) => {
+		const raw: any[] = Array.isArray(data?.data) ? data.data : [];
+		const write = raw.filter((item) => {
+			const id = String(item?.id ?? "");
+			const ts = Number(item?.created_utc ?? 0) * 1000;
+			if (!id || seenIds.has(id)) return false;
+			if (ts < startMs) return false;
+			if (endMs && ts > endMs) return false;
+			seenIds.add(id);
+			return true;
+		});
+		return { raw, write };
+	},
+	maxConsecutiveErrors: 5,
+	backoffMs: (n) => Math.min(2500 * Math.pow(2, n), 45_000),
+	pace: (rawCount) => (rawCount < 100 ? "stop" : 750 + Math.random() * 750),
+	resumeCollectIds: true,
+};
+
+/**
+ * Stream one (entity, dataType) into part-rotated JSONL files. Shared by both
+ * archives; see StreamProvider for the per-archive knobs. Resume re-opens the
+ * last part file and continues from its final timestamp; a scan abort always
+ * unwinds instead of burning the retry budget.
+ */
+async function downloadStreamImpl(
 	entity: EntityInfo,
 	dataType: "posts" | "comments",
 	startMs: number,
@@ -340,12 +251,11 @@ async function downloadPullPushStream(
 	maxTotalSize: number,
 	resume: boolean,
 	onProgress: (p: DownloadProgress) => void,
+	provider: StreamProvider,
 ): Promise<DownloadStreamResult> {
 	const prefix = entity.type === "author" ? "u_" : "r_";
 	const safeName = entity.name.replace(/[^a-zA-Z0-9_-]/g, "_");
 	const baseName = `${prefix}${safeName}_${dataType}`;
-	const pullpushType = dataType === "posts" ? "submission" : "comment";
-	const pageSize = 100;
 
 	await fs.mkdir(outputDir, { recursive: true }).catch(() => {});
 
@@ -375,12 +285,14 @@ async function downloadPullPushStream(
 		try {
 			const content = await fs.readFile(lastFilePath, "utf-8");
 			const lines = content.trim().split("\n").filter(Boolean);
-			for (const line of lines) {
-				try {
-					const parsed = JSON.parse(line);
-					if (parsed?.id) seenIds.add(String(parsed.id));
-				} catch {
-					// ignore malformed resume lines
+			if (provider.resumeCollectIds) {
+				for (const line of lines) {
+					try {
+						const parsed = JSON.parse(line);
+						if (parsed?.id) seenIds.add(String(parsed.id));
+					} catch {
+						// ignore malformed resume lines
+					}
 				}
 			}
 			if (lines.length > 0) {
@@ -395,6 +307,7 @@ async function downloadPullPushStream(
 					currentFilePath = lastFilePath;
 
 					if (lastFileSize >= maxFileSize * 1024 * 1024) {
+						// last part is full — start a fresh one on the next write
 						currentFileIndex = existingFiles.length;
 						currentFileBytes = 0;
 						currentFilePath = "";
@@ -413,7 +326,6 @@ async function downloadPullPushStream(
 
 	let consecutiveErrors = 0;
 	let failed = false;
-	const maxConsecutiveErrors = 5;
 
 	while (true) {
 		if (totalBytes >= maxTotalSize * 1024 * 1024) break;
@@ -426,44 +338,34 @@ async function downloadPullPushStream(
 			currentFileStream = createWriteStream(currentFilePath, { flags: exists ? "a" : "w" });
 		}
 
-		let url = `${PULLPUSH}/reddit/search/${pullpushType}/?${entity.type}=${encodeURIComponent(entity.name)}`;
-		url += `&size=${pageSize}&sort=asc&sort_type=created_utc&after=${Math.floor(currentTimestamp / 1000)}`;
-		if (endMs) url += `&before=${Math.floor(endMs / 1000)}`;
-
 		let data: any;
 		try {
-			data = await fetchJSON(url);
+			const afterSec = Math.floor(currentTimestamp / 1000);
+			const beforeSec = endMs ? Math.floor(endMs / 1000) : null;
+			data = await fetchJSON(provider.buildUrl(entity, dataType, afterSec, beforeSec));
 			consecutiveErrors = 0;
 		} catch (err) {
+			// A scan abort must stop the download, not burn the retry budget.
 			throwIfScanAborted(err);
 			consecutiveErrors++;
-			if (consecutiveErrors >= maxConsecutiveErrors) {
+			if (consecutiveErrors >= provider.maxConsecutiveErrors) {
 				failed = true;
 				break;
 			}
-			await sleep(Math.min(2500 * Math.pow(2, consecutiveErrors), 45_000));
+			await sleep(provider.backoffMs(consecutiveErrors));
 			continue;
 		}
 
-		const rawItems: any[] = Array.isArray(data?.data) ? data.data : [];
-		const items = rawItems.filter((item) => {
-			const id = String(item?.id ?? "");
-			const ts = Number(item?.created_utc ?? 0) * 1000;
-			if (!id || seenIds.has(id)) return false;
-			if (ts < startMs) return false;
-			if (endMs && ts > endMs) return false;
-			seenIds.add(id);
-			return true;
-		});
-		if (rawItems.length === 0) break;
+		const { raw, write } = provider.extractItems(data, { seenIds, startMs, endMs });
+		if (raw.length === 0) break;
 
-		if (items.length > 0) {
-			const lines = items.map((item: any) => JSON.stringify(item)).join("\n") + "\n";
+		if (write.length > 0) {
+			const lines = write.map((item: any) => JSON.stringify(item)).join("\n") + "\n";
 			const encoded = new TextEncoder().encode(lines);
 			currentFileStream.write(encoded);
 			currentFileBytes += encoded.length;
 			totalBytes += encoded.length;
-			totalItems += items.length;
+			totalItems += write.length;
 
 			onProgress({
 				type: dataType,
@@ -471,7 +373,7 @@ async function downloadPullPushStream(
 				currentFile: path.basename(currentFilePath),
 				currentFileSize: currentFileBytes,
 				totalSize: totalBytes,
-				currentTimestamp: items[items.length - 1]?.created_utc ?? 0,
+				currentTimestamp: write[write.length - 1]?.created_utc ?? 0,
 				isDone: false,
 			});
 
@@ -481,22 +383,23 @@ async function downloadPullPushStream(
 			}
 		}
 
-		const lastItem = rawItems[rawItems.length - 1];
+		const lastItem = raw[raw.length - 1];
 		let nextTs: number;
 		if (lastItem?.created_utc) {
 			nextTs = lastItem.created_utc * 1000;
-			if (nextTs <= currentTimestamp) nextTs = currentTimestamp + 1000;
+			if (nextTs <= currentTimestamp) nextTs = currentTimestamp + 1;
 		} else {
 			nextTs = currentTimestamp + 1000;
 		}
 		currentTimestamp = nextTs;
 
-		if (rawItems.length < pageSize) break;
-		await sleep(750 + Math.random() * 750);
+		const pacing = provider.pace(raw.length);
+		if (pacing === "stop") break;
+		if (pacing > 0) await sleep(pacing);
 	}
 
 	if (currentFileStream) {
-		await new Promise<void>((resolve) => currentFileStream.end(resolve));
+		await new Promise<void>((resolve) => currentFileStream!.end(resolve));
 	}
 
 	onProgress({
@@ -565,7 +468,7 @@ export async function downloadUser(
 			}
 		};
 
-		const arctic = await downloadStream(entity, dt, startMs, endMs, outputDir, maxSizeMB, maxTotalMB, resume, reportProgress("arctic-shift"));
+		const arctic = await downloadStreamImpl(entity, dt, startMs, endMs, outputDir, maxSizeMB, maxTotalMB, resume, reportProgress("arctic-shift"), arcticStreamProvider);
 		if (arctic.itemsDownloaded > 0) {
 			totals[dt] += arctic.itemsDownloaded;
 			if (arctic.failed) {
@@ -575,7 +478,7 @@ export async function downloadUser(
 		}
 
 		onProgress?.(`[${dt}] Arctic Shift returned no data${arctic.failed ? " after repeated errors" : ""}; falling back to PullPush...`);
-		const pullpush = await downloadPullPushStream(entity, dt, startMs, endMs, outputDir, maxSizeMB, maxTotalMB, resume, reportProgress("pullpush"));
+		const pullpush = await downloadStreamImpl(entity, dt, startMs, endMs, outputDir, maxSizeMB, maxTotalMB, resume, reportProgress("pullpush"), pullpushStreamProvider);
 		totals[dt] += pullpush.itemsDownloaded;
 		if (pullpush.failed) {
 			onProgress?.(`[${dt}] PullPush stopped after ${pullpush.itemsDownloaded} item(s) due repeated errors.`);

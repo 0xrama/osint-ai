@@ -29,7 +29,9 @@
  * so the handle in an old snapshot may have belonged to someone else entirely.
  */
 
-import { activeRunControl, combineSignals, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
+import { ScanAbortedError } from "../runtime/run-control.ts";
+import { ioConcurrency, mapPool } from "./concurrency.ts";
+import { dedupePassHandles, scanFetch } from "./net-pass-plumbing.ts";
 
 export interface ArchiveSnapshot {
   /** Canonical CDX URL key (e.g. "twitter.com/handle/"). */
@@ -70,8 +72,6 @@ export interface ArchivePassDeps {
   fetchJson?: (url: string) => Promise<any>;
 }
 
-import { ioConcurrency, mapPool } from "./concurrency.ts";
-
 const CDX_ENDPOINT = "http://web.archive.org/cdx/search/cdx";
 /** NOTE: deliberately NO `collapse=urlkey`. With an exact-URL query every
  *  capture of the URL shares one urlkey, so collapse=urlkey would return a
@@ -87,27 +87,12 @@ const MAX_HANDLES_DEFAULT = 2;
 
 /** Real-network fetchJson: 10s hard timeout, never throws (null on failure —
  *  swallowed upstream as "no snapshots for this query"). */
-async function defaultFetchJson(url: string): Promise<any> {
+function defaultFetchJson(url: string): Promise<any> {
   // One CDX query = one outbound request against the scan budget.
-  const runControl = activeRunControl();
-  runControl?.acquireOutbound(url);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  const combined = combineSignals(controller.signal, runControl?.signal);
-  try {
-    const res = await fetch(url, { headers: { "User-Agent": UA }, signal: combined.signal });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch (err) {
-    // An aborted scan must stop the pass, not degrade into "no snapshots".
-    throwIfScanAborted(err);
-    return null;
-  } finally {
-    combined.dispose();
-    clearTimeout(timer);
-  }
+  return scanFetch(url, { ua: UA, timeoutMs: TIMEOUT_MS, fallback: null }, (res) =>
+    res.ok ? res.json() : Promise.resolve(null),
+  );
 }
-
 
 /** CDX JSON is an array of arrays: row 0 is the header
  *  ["url","timestamp","original","mimetype","statuscode","digest","length"].
@@ -153,17 +138,9 @@ export async function runArchivePass(
   onProgress?: (msg: string) => void,
 ): Promise<ArchivePassResult> {
   const maxHandles = opts.maxHandles ?? MAX_HANDLES_DEFAULT;
-  const injected = opts.deps?.fetchJson;
-  const fetchJson = injected ?? defaultFetchJson;
+  const fetchJson = opts.deps?.fetchJson ?? defaultFetchJson;
 
-  const seen = new Map<string, string>();
-  for (const raw of handles) {
-    const h = raw.replace(/^@/, "").trim();
-    if (h.length < 2) continue;
-    const key = h.toLowerCase();
-    if (!seen.has(key)) seen.set(key, h);
-  }
-  const archiveHandles = [...seen.values()].slice(0, maxHandles);
+  const archiveHandles = dedupePassHandles(handles, { max: maxHandles, min: 2 });
 
   onProgress?.(
     `[archive-pass] Querying Wayback CDX for ${archiveHandles.length} handle(s) × ${profilePatterns("x").length} platforms...`,

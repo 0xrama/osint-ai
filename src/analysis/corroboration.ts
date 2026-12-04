@@ -35,13 +35,13 @@
  * `emptyFindings()` in findings.ts.
  */
 
-import { findHandleToken, normalizeHandleKey, type DirectIdentifiers } from "./extract.ts";
+import { mentionsHandleToken, normalizeHandleKey, type DirectIdentifiers } from "./extract.ts";
 import { rankHandles, type WebSweepResult } from "./web-sweep.ts";
 import { buildIdentityGraph, hasUnlinkedUsernameMatch, type IdentityGraph } from "./identity-graph.ts";
 import type { GitHubPassResult, GitHubIdentity } from "./github-pass.ts";
 import { isReclaimedHandle, type TwitterPassResult } from "./twitter-pass.ts";
 import { BRIDGE_CONF_CLEAR } from "./web-sweep.ts";
-import type { StructuredFindings, Finding, FindingCategory } from "./findings.ts";
+import { CONF_BADGE, CONF_ORDER, RISK_BADGE, type StructuredFindings, type Finding, type FindingCategory } from "./findings.ts";
 import { buildVerdict, emptyVerdict, isStrongIdentitySignal, type AuditVerdict, type Contradiction } from "./evidence.ts";
 import { isContentlessEmail } from "./text-heuristics.ts";
 
@@ -56,6 +56,11 @@ export type SignalType =
 
 /** Confidence buckets — reuse the report-wide vocabulary. */
 export type Confidence = "low" | "medium" | "high";
+
+/** The observation domains that contribute sources to a cluster — the pipes
+ *  behind the `SourceBreakdown` fields (`reddit_evidence` arrives via
+ *  `reddit`). */
+type Domain = "reddit" | "web" | "github" | "direct" | "twitter";
 
 /** Which independent domains contributed to a cluster. Each field counts
  *  DISTINCT sources within that domain (not a boolean). `twitter` is OPTIONAL
@@ -276,9 +281,6 @@ export function calibrateConfidence(
   return { confidence, independentSources, domainCount };
 }
 
-/** Signal types that directly attribute a real person (drive the risk ladder). */
-const strongIdentityType = (t: SignalType): boolean => isStrongIdentitySignal(t);
-
 /**
  * Corroboration bonus for a handle's sweep tier.
  *
@@ -305,11 +307,23 @@ function bridgeTierBonus(
  * Contradiction detection + overallRisk ladder.
  * ──────────────────────────────────────────────────────────────────────── */
 
-const CONF_ORDER: Record<Confidence, number> = { high: 0, medium: 1, low: 2 };
+// CONF_ORDER (and the render badges) come from findings.ts — the report-wide
+// low/medium/high vocabulary, defined once.
 
 /** Order confidence so "high" is the strongest (low < medium < high). */
 export function maxRisk(a: Confidence, b: Confidence): Confidence {
   return CONF_ORDER[a] <= CONF_ORDER[b] ? a : b;
+}
+
+/** Stable total order over clusters: high confidence first, then more
+ *  independent sources, then key — the ONE comparator behind both the
+ *  result ordering and the renderer's table. */
+function compareClusters(a: CorroborationCluster, b: CorroborationCluster): number {
+  return (
+    CONF_ORDER[a.confidence] - CONF_ORDER[b.confidence] ||
+    b.independentSources - a.independentSources ||
+    a.key.localeCompare(b.key)
+  );
 }
 
 /**
@@ -327,7 +341,7 @@ export function mapOverallRisk(
   const high = clusters.filter((c) => c.confidence === "high");
   const med = clusters.filter((c) => c.confidence === "medium");
   const strongIdentity = high.some(
-    (c) => strongIdentityType(c.signalType) && c.independentSources >= 2,
+    (c) => isStrongIdentitySignal(c.signalType) && c.independentSources >= 2,
   );
 
   let risk: Confidence;
@@ -358,7 +372,7 @@ interface ClusterAccumulator {
   /** canonical display value (best-scoring surface form seen) */
   value: string;
   /** domain of the current best display value */
-  displayDomain: "reddit" | "web" | "github" | "direct" | "twitter";
+  displayDomain: Domain;
   reddit: Set<string>;
   web: Set<string>;
   github: Set<string>;
@@ -366,8 +380,6 @@ interface ClusterAccumulator {
   twitter: Set<string>;
   evidence: string[];
   rawValues: Set<string>;
-  /** GitHub anchor string when the account-created date exists (for age check) */
-  accountCreated?: string;
   /** handle tier from rankHandles (bridge / cross-platform cluster) */
   tier?: "bridge" | "cross-platform cluster";
   /** the sweep's deterministic confidence for the bridge evidence (max entry) */
@@ -379,11 +391,7 @@ function isEmptyBreakdown(b: SourceBreakdown): boolean {
 }
 
 /** Add a source identifier to a cluster's domain set (dedup intrinsic). */
-function addSource(
-  acc: ClusterAccumulator,
-  domain: "reddit" | "web" | "github" | "direct" | "twitter",
-  id: string,
-): void {
+function addSource(acc: ClusterAccumulator, domain: Domain, id: string): void {
   if (!id) return;
   acc[domain].add(id);
 }
@@ -414,18 +422,6 @@ function normPermalink(permalink: string): string {
     .replace(/^https?:\/\/(www\.)?/i, "")
     .replace(/^(?:old\.|new\.|np\.)?reddit\.com(?=\/)/i, "")
     .toLowerCase();
-}
-
-/**
- * Word-boundary mention test for a handle spelling in free text — the
- * canonical rule from extract.ts (`handleTokenSource`), shared with the
- * sweep's bridges, the identity graph's disclosure edges and the Twitter
- * triage. A handle inside a path/query fragment (`/xyz42/i/`, `?id=xyz42`)
- * or a neighbouring handle (`xyz42-alt`) does NOT count, while `@xyz42`,
- * `[xyz42]`, `"xyz42"` and bare ` xyz42 ` do.
- */
-function mentionsHandleToken(text: string, handle: string): boolean {
-  return findHandleToken(text, handle) >= 0;
 }
 
 /** Short verbatim snippet around the first occurrence of `handle` — evidence
@@ -509,7 +505,7 @@ function computeInner(
     norm: string;
     /** surface display value (longest wins) */
     display: string;
-    domain: "reddit" | "web" | "github" | "direct" | "twitter";
+    domain: Domain;
     /** source identifier within its domain */
     sourceId: string;
     /** extra evidence string for the cluster */
@@ -522,6 +518,12 @@ function computeInner(
   };
 
   const candidates: Candidate[] = [];
+
+  /** Distinct normalized evidence permalinks of a finding — one independent
+   *  Reddit source each (used by both the claim loop and the handle-disclosure
+   *  join below). */
+  const evidencePermalinks = (f: Finding): string[] =>
+    [...new Set((f?.evidence ?? []).map((e) => normPermalink(String(e?.permalink ?? ""))).filter(Boolean))];
 
   // --- Structured findings (Reddit domain, permalinks) ---
   const findings: Finding[] = structured?.findings ?? [];
@@ -536,12 +538,10 @@ function computeInner(
     const claim = String(f?.claim ?? "").trim();
     if (!claim) continue;
 
-    const permalinks = (f?.evidence ?? [])
-      .map((e) => normPermalink(String(e?.permalink ?? "")))
-      .filter(Boolean);
     // Distinct permalinks = independent Reddit sources. A finding with a claim
     // but no permalinks still counts as 1 weak source (never silently vanishes).
-    const perms = permalinks.length > 0 ? [...new Set(permalinks)] : [""];
+    const permalinks = evidencePermalinks(f);
+    const perms = permalinks.length > 0 ? permalinks : [""];
     const norm = normalizeClaimValue(signalType, claim);
 
     for (const p of perms) {
@@ -755,6 +755,13 @@ function computeInner(
   // --- Twitter pass (twitter domain: profile reads + alt-account candidates) ---
   const twitter = input.twitter;
   const twitterHandleCreated = new Map<string, string>(); // norm -> createdAtISO
+  /** Display name → real_name candidate guard (profile + alt accounts): a
+   *  multi-token name with ≥2 substantial tokens that doesn't echo the
+   *  handle — the "0x handle with an Indian-name display name" signature. */
+  const isDisplayNameLeak = (name: string, handleNorm: string): boolean =>
+    /\s/.test(name) &&
+    name.split(/\s+/).filter((t) => t.length >= 2).length >= 2 &&
+    normalizeHandleKey(name) !== handleNorm;
   for (const r of twitter?.results ?? []) {
     const p = r.profile;
     if (!p) continue;
@@ -784,11 +791,7 @@ function computeInner(
     // Display name → real_name candidate (multi-token names that don't echo
     // the handle — the "0x handle with an Indian-name display name" signature).
     const name = String(p.name ?? "").trim();
-    if (
-      /\s/.test(name) &&
-      name.split(/\s+/).filter((t) => t.length >= 2).length >= 2 &&
-      normalizeHandleKey(name) !== norm
-    ) {
+    if (isDisplayNameLeak(name, norm)) {
       candidates.push({
         signalType: "real_name",
         norm: normalizeName(name),
@@ -823,11 +826,7 @@ function computeInner(
         platform: "x",
       });
       const altName = String(alt.profile.name ?? "").trim();
-      if (
-        /\s/.test(altName) &&
-        altName.split(/\s+/).filter((t) => t.length >= 2).length >= 2 &&
-        normalizeHandleKey(altName) !== altNorm
-      ) {
+      if (isDisplayNameLeak(altName, altNorm)) {
         candidates.push({
           signalType: "real_name",
           norm: normalizeName(altName),
@@ -872,11 +871,22 @@ function computeInner(
   // Exact-keyed clusters: handles + emails.
   const clusters = new Map<string, ClusterAccumulator>();
 
+  /** Display-value preference — the ONE rule (typed entity fields beat
+   *  verbose LLM claim sentences; among equals, the longest wins), applied
+   *  both when a cluster is re-seen and when a fuzzy candidate merges in. */
+  const preferDisplay = (acc: ClusterAccumulator, domain: Domain, display: string): void => {
+    if (displayScore(domain, display) > displayScore(acc.displayDomain, acc.value)) {
+      acc.value = display;
+      acc.displayDomain = domain;
+    }
+    acc.rawValues.add(display);
+  };
+
   const findOrCreate = (
     signalType: SignalType,
     norm: string,
     display: string,
-    domain: "reddit" | "web" | "github" | "direct" | "twitter" = "web",
+    domain: Domain = "web",
   ): ClusterAccumulator => {
     const key = `${signalType}:${norm}`;
     let acc = clusters.get(key);
@@ -896,19 +906,14 @@ function computeInner(
       };
       clusters.set(key, acc);
     } else {
-      // Prefer typed fields over claim sentences; among equals, the longest.
-      if (displayScore(domain, display) > displayScore(acc.displayDomain, acc.value)) {
-        acc.value = display;
-        acc.displayDomain = domain;
-      }
-      acc.rawValues.add(display);
+      preferDisplay(acc, domain, display);
     }
     return acc;
   };
 
   const addToCluster = (
     acc: ClusterAccumulator,
-    domain: "reddit" | "web" | "github" | "direct" | "twitter",
+    domain: Domain,
     sourceId: string,
     evidence: string,
   ) => {
@@ -938,7 +943,7 @@ function computeInner(
 
   const handleSources = new Map<
     string,
-    Array<{ domain: "reddit" | "web" | "github" | "direct" | "twitter"; sourceId: string; evidence: string }>
+    Array<{ domain: Domain; sourceId: string; evidence: string }>
   >();
   for (const c of candidates) {
     if (c.signalType !== "handle") continue;
@@ -1020,11 +1025,7 @@ function computeInner(
     if (cat !== "cross_platform_handle" && cat !== "external_link") continue;
     const claim = String(f?.claim ?? "");
     if (!claim) continue;
-    const permalinks = [...new Set(
-      (f?.evidence ?? [])
-        .map((e) => normPermalink(String(e?.permalink ?? "")))
-        .filter(Boolean),
-    )];
+    const permalinks = evidencePermalinks(f);
     if (permalinks.length === 0) continue;
     for (const { acc, norm } of handleClusterNorms()) {
       const spellings = [...acc.rawValues, norm].filter(Boolean);
@@ -1064,25 +1065,9 @@ function computeInner(
       if (!c.norm) continue;
       matched = findOrCreate(c.signalType, c.norm, c.display, c.domain);
     } else {
-      // Prefer typed fields over claim sentences; among equals, the longest.
-      if (displayScore(c.domain, c.display) > displayScore(matched.displayDomain, matched.value)) {
-        matched.value = c.display;
-        matched.displayDomain = c.domain;
-      }
-      matched.rawValues.add(c.display);
+      preferDisplay(matched, c.domain, c.display);
     }
     addToCluster(matched, c.domain, c.sourceId, c.evidence);
-  }
-
-  // Attach GitHub account-created year to age clusters for contradiction math.
-  for (const id of ghIdentities) {
-    const login = String(id?.login ?? "").toLowerCase();
-    if (!id?.accountCreated) continue;
-    for (const acc of clusters.values()) {
-      if (acc.signalType === "age" && login) {
-        acc.accountCreated ??= id.accountCreated;
-      }
-    }
   }
 
   /* ── Finalize + calibrate clusters ── */
@@ -1227,20 +1212,13 @@ function computeInner(
   });
 
   return {
-    clusters: finalClusters.sort(
-      (a, b) =>
-        CONF_ORDER[a.confidence] - CONF_ORDER[b.confidence] ||
-        b.independentSources - a.independentSources ||
-        a.key.localeCompare(b.key),
-    ),
+    clusters: finalClusters.sort(compareClusters),
     overallRisk,
     contradictions: uniqueContradictions,
     warnings: [...new Set(warnings)].sort(),
     verdict,
   };
 }
-
-/** Containment / token-overlap predicate for fuzzy cluster merging. */
 
 /**
  * All comma-split location segments, lowercased/trimmed, parentheticals
@@ -1257,6 +1235,7 @@ function locationSegments(raw: string): string[] {
     .filter(Boolean);
 }
 
+/** Containment / token-overlap predicate for fuzzy cluster merging. */
 function signalValuesOverlap(
   signalType: SignalType,
   existingValue: string,
@@ -1310,7 +1289,7 @@ function signalValuesOverlap(
 /** Display-value preference: typed entity fields (GitHub/web/twitter/direct)
  * beat verbose LLM claim sentences; among equals, longer (more specific)
  * wins. */
-function displayScore(domain: "reddit" | "web" | "github" | "direct" | "twitter", display: string): number {
+function displayScore(domain: Domain, display: string): number {
   const isClaim = domain === "reddit";
   return (isClaim ? 0 : 1) * 1000 + (isClaim ? -display.length : display.length);
 }
@@ -1324,9 +1303,8 @@ function normalizeClaimValue(signalType: SignalType, claim: string): string {
       return normalizeEmployer(claim);
     case "real_name":
       return normalizeName(claim);
-    case "age":
-      return claim.trim().toLowerCase();
     default:
+      // age (and anything else): the raw claim surface, lowercased.
       return claim.trim().toLowerCase();
   }
 }
@@ -1357,18 +1335,6 @@ export function computeCorroboration(
 /* ────────────────────────────────────────────────────────────────────────
  * Markdown renderer (style-matched to renderWebSweepBlock/renderGitHubBlock).
  * ──────────────────────────────────────────────────────────────────────── */
-
-const CONF_BADGE: Record<Confidence, string> = {
-  high: "🔴 HIGH",
-  medium: "🟡 MEDIUM",
-  low: "⚪ LOW",
-};
-
-const RISK_BADGE: Record<Confidence, string> = {
-  high: "🔴 HIGH",
-  medium: "🟡 MEDIUM",
-  low: "🟢 LOW",
-};
 
 const SIGNAL_LABEL: Record<SignalType, string> = {
   location: "location",
@@ -1402,12 +1368,7 @@ export function renderCorroborationBlock(result: CorroborationResult): string {
     lines.push(`| Confidence | Type | Value | Sources | Domains | Breakdown | Flags |`);
     lines.push(`|------------|------|-------|---------|---------|-----------|-------|`);
 
-    const sorted = [...result.clusters].sort(
-      (a, b) =>
-        CONF_ORDER[a.confidence] - CONF_ORDER[b.confidence] ||
-        b.independentSources - a.independentSources ||
-        a.key.localeCompare(b.key),
-    );
+    const sorted = [...result.clusters].sort(compareClusters);
 
     for (const c of sorted) {
       const breakdownParts: string[] = [];

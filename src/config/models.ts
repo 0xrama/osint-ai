@@ -20,52 +20,33 @@ import { modelEnvKey, resolveProvider, type Provider } from "../runtime/provider
 
 export type ModelRole = "subagent" | "synthesis";
 
-export const DEFAULT_SUBAGENT_MODEL = "deepseek-v4-flash";
-export const DEFAULT_STRONG_MODEL = "deepseek-v4-pro";
-
-/** Default display model for the Claude Code CLI backend when CLAUDE_CODE_MODEL is unset. */
-export const DEFAULT_CLAUDE_CODE_MODEL = "sonnet";
-
-/** Default display model for Codex CLI when CODEX_CLI_MODEL is unset. */
-export const DEFAULT_CODEX_CLI_MODEL = "(codex cli default)";
-
-/** Default display model for Pi CLI when PI_MODEL is unset. */
-export const DEFAULT_PI_MODEL = "(pi default)";
-
-/** Default display model for Antigravity CLI when ANTIGRAVITY_MODEL is unset. */
-export const DEFAULT_ANTIGRAVITY_MODEL = "(antigravity default)";
-
 /**
  * Role -> model id registry. Edit these to re-target the whole app.
  */
 export const MODEL_REGISTRY: Record<ModelRole, string> = {
-  subagent: DEFAULT_SUBAGENT_MODEL, // deep domain sub-agents + consolidation
-  synthesis: DEFAULT_STRONG_MODEL, // main final analysis (deep synthesis + live agent)
+  subagent: "deepseek-v4-flash", // deep domain sub-agents + consolidation
+  synthesis: "deepseek-v4-pro", // main final analysis (deep synthesis + live agent)
 };
 
-/** The single default model id (used by resolveModel's fallback + status display). */
-export const DEFAULT_MODEL = DEFAULT_SUBAGENT_MODEL;
-
-/** Per-provider model default, used when that provider's model env is unset.
+/** Display default for each CLI backend when its model env var is unset.
  *  (openai resolves per role from MODEL_REGISTRY instead — one model per
  *  boundary for the CLIs, role tiers for the API backends.) */
-const PROVIDER_MODEL_DEFAULTS: Record<Provider, string> = {
-  openai: DEFAULT_SUBAGENT_MODEL, // unused: openai resolves through MODEL_REGISTRY
-  "claude-code": DEFAULT_CLAUDE_CODE_MODEL,
-  "codex-cli": DEFAULT_CODEX_CLI_MODEL,
-  pi: DEFAULT_PI_MODEL,
-  antigravity: DEFAULT_ANTIGRAVITY_MODEL,
+const CLI_MODEL_DEFAULTS: Record<Exclude<Provider, "openai">, string> = {
+  "claude-code": "sonnet",
+  "codex-cli": "(codex cli default)",
+  pi: "(pi default)",
+  antigravity: "(antigravity default)",
 };
 
 /**
  * Resolve a model id for a given role. Provider-aware:
- *   - claude-code: CLAUDE_CODE_MODEL env (or DEFAULT_CLAUDE_CODE_MODEL). Role
- *     tiers are ignored — one model per claude-code session.
+ *   - claude-code: CLAUDE_CODE_MODEL env (default "sonnet"). Role tiers are
+ *     ignored — one model per claude-code session.
  *   - codex-cli: CODEX_CLI_MODEL env (or Codex CLI's own configured default).
  *     Role tiers are ignored — one model per codex session.
- *   - pi: PI_MODEL env (or DEFAULT_PI_MODEL). Role tiers are ignored.
- *   - antigravity: ANTIGRAVITY_MODEL / AGY_MODEL env (or DEFAULT_ANTIGRAVITY_MODEL).
- *     Role tiers are ignored.
+ *   - pi: PI_MODEL env (default "(pi default)"). Role tiers are ignored.
+ *   - antigravity: ANTIGRAVITY_MODEL / AGY_MODEL env (default "(antigravity
+ *     default)"). Role tiers are ignored.
  *   - openai: OPENAI_MODEL env (overrides every role) → MODEL_REGISTRY[role].
  *
  * The provider→env-key mapping lives in providers/index.ts (modelEnvKey),
@@ -75,17 +56,11 @@ const PROVIDER_MODEL_DEFAULTS: Record<Provider, string> = {
 export function resolveModel(role: ModelRole = "subagent"): string {
   const provider = resolveProvider();
   const envModel = process.env[modelEnvKey(provider)]?.trim();
-  if (provider === "openai") {
-    if (envModel) return envModel;
-    const registered = (MODEL_REGISTRY as Record<string, string | undefined>)[
-      role
-    ];
-    return registered ?? DEFAULT_MODEL;
-  }
+  if (provider === "openai") return envModel || MODEL_REGISTRY[role];
   if (provider === "antigravity") {
-    return envModel || process.env.AGY_MODEL?.trim() || DEFAULT_ANTIGRAVITY_MODEL;
+    return envModel || process.env.AGY_MODEL?.trim() || CLI_MODEL_DEFAULTS.antigravity;
   }
-  return envModel || PROVIDER_MODEL_DEFAULTS[provider];
+  return envModel || CLI_MODEL_DEFAULTS[provider];
 }
 
 /** Human-readable summary of the active provider + role split, for logs. */

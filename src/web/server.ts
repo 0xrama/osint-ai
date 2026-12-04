@@ -40,6 +40,14 @@ const PORT = Number.parseInt(process.env.DASHBOARD_PORT ?? process.env.PORT ?? "
  */
 const HOSTNAME = "127.0.0.1";
 
+/** Canonical provider ids the panel's provider select may send; anything
+ *  else (including "auto") is resolved against the boot environment. */
+const PANEL_PROVIDERS = new Set<string>(["openai", "claude-code", "codex-cli", "pi", "antigravity"]);
+
+/** Filenames (basename only) that may be served out of reports/. Shared by
+ *  the directory listing and the per-file reader so the two can't drift. */
+const REPORT_FILE_PATTERN = /^[A-Za-z0-9._ -]+\.(md|json)$/i;
+
 loadEnvFile();
 mkdirSync(REPORTS_DIR, { recursive: true });
 mkdirSync(DATA_DIR, { recursive: true });
@@ -151,7 +159,7 @@ function readJsonBody<T>(request: Request): Promise<T> {
 
 function safeReportFile(file: string): string {
 	const name = basename(decodeURIComponent(file));
-	if (!/^[A-Za-z0-9._ -]+\.(md|json)$/i.test(name)) throw new Error("Unknown report file.");
+	if (!REPORT_FILE_PATTERN.test(name)) throw new Error("Unknown report file.");
 	const path = join(REPORTS_DIR, name);
 	if (!existsSync(path)) throw new Error("Report not found.");
 	return path;
@@ -183,40 +191,34 @@ function timestampFromFilename(value: string): string {
 	return Number.isNaN(date.getTime()) ? value : date.toISOString();
 }
 
-function contentFromReport(raw: string, type: "markdown" | "json"): string {
-	if (type === "markdown") return raw;
+/** Parse a JSON report body once; undefined means "not valid JSON" (the
+ *  extractors below all fall back to markdown-style behavior in that case). */
+function tryJson<T = any>(raw: string): T | undefined {
 	try {
-		const parsed = JSON.parse(raw);
-		if (typeof parsed?.content === "string") return parsed.content;
-		return JSON.stringify(parsed, null, 2);
+		return JSON.parse(raw) as T;
 	} catch {
-		return raw;
+		return undefined;
 	}
 }
 
-function riskFromContent(raw: string, type: "markdown" | "json"): string {
-	if (type === "json") {
-		try {
-			const parsed = JSON.parse(raw);
-			const risk = parsed?.structured?.overallRisk ?? parsed?.overallRisk;
-			if (typeof risk === "string" && risk.trim()) return risk.trim();
-		} catch {
-			// Fall through to markdown-style extraction.
-		}
+function contentFromReport(raw: string, type: "markdown" | "json", parsed?: any): string {
+	if (type === "markdown" || parsed === undefined) return raw;
+	return typeof parsed?.content === "string" ? parsed.content : JSON.stringify(parsed, null, 2);
+}
+
+function riskFromContent(raw: string, type: "markdown" | "json", parsed?: any): string {
+	if (type === "json" && parsed !== undefined) {
+		const risk = parsed?.structured?.overallRisk ?? parsed?.overallRisk;
+		if (typeof risk === "string" && risk.trim()) return risk.trim();
 	}
 	const match = raw.match(/\b(?:overall\s+risk|risk\s+level|risk)\b[^A-Za-z0-9]{0,24}(critical|high|medium|low)\b/i);
 	return match?.[1]?.toLowerCase() ?? "unknown";
 }
 
-function findingCountFromContent(raw: string, type: "markdown" | "json"): number {
+function findingCountFromContent(raw: string, type: "markdown" | "json", parsed?: any): number {
 	if (type === "json") {
-		try {
-			const parsed = JSON.parse(raw);
-			const findings = parsed?.structured?.findings ?? parsed?.findings;
-			return Array.isArray(findings) ? findings.length : 0;
-		} catch {
-			return 0;
-		}
+		const findings = parsed?.structured?.findings ?? parsed?.findings;
+		return Array.isArray(findings) ? findings.length : 0;
 	}
 	const headingMatches = raw.match(/^#{2,4}\s+.*finding/gim);
 	if (headingMatches?.length) return headingMatches.length;
@@ -245,22 +247,25 @@ function summarizeReport(file: string): ReportSummary {
 	}
 	const type = extname(file).toLowerCase() === ".json" ? "json" : "markdown";
 	const raw = readFileSync(path, "utf-8");
-	const content = contentFromReport(raw, type);
-	const parsed = parseReportName(file, content);
-	const directIdentifiers = extractDirectIdentifiers([content], parsed.username);
+	// One parse feeds the content/risk/finding extractors (they used to each
+	// re-parse the same raw text).
+	const parsed = type === "json" ? tryJson(raw) : undefined;
+	const content = contentFromReport(raw, type, parsed);
+	const parsedName = parseReportName(file, content);
+	const directIdentifiers = extractDirectIdentifiers([content], parsedName.username);
 	const brief = extractReportBrief(content);
 
 	const summary: ReportSummary = {
 		file,
-		username: parsed.username,
+		username: parsedName.username,
 		type,
-		generatedAt: generatedAtFromContent(raw, parsed.generatedAt || stats.mtime.toISOString()),
+		generatedAt: generatedAtFromContent(raw, parsedName.generatedAt || stats.mtime.toISOString()),
 		modifiedAt: stats.mtime.toISOString(),
 		size: stats.size,
-		risk: riskFromContent(raw, type),
+		risk: riskFromContent(raw, type, parsed),
 		brief,
 		identifierCount: directIdentifiers.emails.length + directIdentifiers.socialHandles.length,
-		findingCount: findingCountFromContent(raw, type),
+		findingCount: findingCountFromContent(raw, type, parsed),
 	};
 	summaryCache.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, summary });
 	return summary;
@@ -270,7 +275,7 @@ function summarizeReport(file: string): ReportSummary {
 export function listReports(): ReportSummary[] {
 	if (!existsSync(REPORTS_DIR)) return [];
 	return readdirSync(REPORTS_DIR)
-		.filter((file) => /^[A-Za-z0-9._ -]+\.(md|json)$/i.test(file))
+		.filter((file) => REPORT_FILE_PATTERN.test(file))
 		.map((file) => summarizeReport(file))
 		.sort((a, b) => Date.parse(b.generatedAt || b.modifiedAt) - Date.parse(a.generatedAt || a.modifiedAt));
 }
@@ -280,27 +285,14 @@ export function getReport(file: string): ReportDetail {
 	const path = safeReportFile(file);
 	const summary = summarizeReport(basename(path));
 	const raw = readFileSync(path, "utf-8");
-	const content = contentFromReport(raw, summary.type);
+	const content = contentFromReport(raw, summary.type, summary.type === "json" ? tryJson(raw) : undefined);
 	const directIdentifiers = extractDirectIdentifiers([content], summary.username);
 	return { summary, content, directIdentifiers };
 }
 
 function serializeJob(job: ScanJob): Omit<ScanJob, "subscribers"> {
-	return {
-		id: job.id,
-		status: job.status,
-		options: job.options,
-		limits: job.limits,
-		startedAt: job.startedAt,
-		updatedAt: job.updatedAt,
-		completedAt: job.completedAt,
-		reportFile: job.reportFile,
-		brief: job.brief,
-		error: job.error,
-		abortReason: job.abortReason,
-		retryOf: job.retryOf,
-		logs: job.logs,
-	};
+	const { subscribers: _subscribers, ...rest } = job;
+	return rest;
 }
 
 /** Persist the mutable state of a job after any transition. */
@@ -338,14 +330,7 @@ function broadcastJob(job: ScanJob, event = "job"): void {
 function normalizeScanRequest(input: ScanRequest): ScanJob["options"] {
 	const username = cleanUsername(input.username ?? "");
 	validateUsername(username);
-	const provider =
-		input.provider === "openai" ||
-		input.provider === "claude-code" ||
-		input.provider === "codex-cli" ||
-		input.provider === "pi" ||
-		input.provider === "antigravity"
-			? input.provider
-			: "auto";
+	const provider = PANEL_PROVIDERS.has(input.provider) ? input.provider : "auto";
 	const years = Number.parseInt(String(input.years ?? 7), 10);
 	if (!Number.isFinite(years) || years < 1 || years > 20) {
 		throw new Error("Years must be a number from 1 to 20.");
@@ -643,48 +628,46 @@ async function handleApi(request: Request, url: URL): Promise<Response> {
 			return errorResponse(err?.message ?? String(err), 400);
 		}
 	}
-	if (request.method === "POST" && /^\/api\/scans\/[^/]+\/cancel$/.test(pathname)) {
-		const id = pathname.split("/")[3];
+	const scanAction = request.method === "POST" ? pathname.match(/^\/api\/scans\/([^/]+)\/(cancel|retry)$/) : null;
+	if (scanAction) {
+		const [, id, action] = scanAction;
 		const job = jobs.get(id);
 		if (!job) return errorResponse("Scan job not found.", 404);
-		if (job.status !== "queued" && job.status !== "running") {
-			return errorResponse(`Job is ${job.status}; only queued or running scans can be cancelled.`, 409);
+		if (action === "cancel") {
+			if (job.status !== "queued" && job.status !== "running") {
+				return errorResponse(`Job is ${job.status}; only queued or running scans can be cancelled.`, 409);
+			}
+			if (job.status === "queued") {
+				job.status = "cancelled";
+				job.abortReason = "cancelled";
+				job.error = "Cancelled before start.";
+				job.completedAt = new Date().toISOString();
+				job.updatedAt = job.completedAt;
+				addJobLog(job, "status", "Cancelled before start.");
+				broadcastJob(job, "cancelled");
+			} else {
+				// The control's signal kills in-flight fetches and CLI children; the
+				// run loop then reports the job cancelled when it unwinds.
+				jobControls.get(id)?.abort("cancelled");
+				addJobLog(job, "status", "Cancel requested — stopping in-flight work...");
+			}
+			return jsonResponse({ job: serializeJob(job) });
 		}
-		if (job.status === "queued") {
-			job.status = "cancelled";
-			job.abortReason = "cancelled";
-			job.error = "Cancelled before start.";
-			job.completedAt = new Date().toISOString();
-			job.updatedAt = job.completedAt;
-			addJobLog(job, "status", "Cancelled before start.");
-			broadcastJob(job, "cancelled");
-		} else {
-			// The control's signal kills in-flight fetches and CLI children; the
-			// run loop then reports the job cancelled when it unwinds.
-			jobControls.get(id)?.abort("cancelled");
-			addJobLog(job, "status", "Cancel requested — stopping in-flight work...");
-		}
-		return jsonResponse({ job: serializeJob(job) });
-	}
-	if (request.method === "POST" && /^\/api\/scans\/[^/]+\/retry$/.test(pathname)) {
-		const id = pathname.split("/")[3];
-		const source = jobs.get(id);
-		if (!source) return errorResponse("Scan job not found.", 404);
 		const retryable: JobStatus[] = ["interrupted", "failed", "cancelled", "timed_out"];
-		if (!retryable.includes(source.status)) {
+		if (!retryable.includes(job.status)) {
 			return errorResponse(
-				`Job is ${source.status}; only interrupted, failed, cancelled, or timed-out scans can be retried.`,
+				`Job is ${job.status}; only interrupted, failed, cancelled, or timed-out scans can be retried.`,
 				409,
 			);
 		}
 		try {
-			assertLLMConfig({ provider: effectiveRuntime(source.options).provider });
+			assertLLMConfig({ provider: effectiveRuntime(job.options).provider });
 			// Explicit retry = a NEW job carrying the interrupted job's exact
 			// provider/model/toggle/limits snapshot (already the EFFECTIVE values —
 			// provider/model were resolved when the original job was enqueued).
 			// No mid-scan resume.
-			const job = enqueueJob(source.options, source.limits, source.id);
-			return jsonResponse({ job: serializeJob(job) }, 202);
+			const retried = enqueueJob(job.options, job.limits, job.id);
+			return jsonResponse({ job: serializeJob(retried) }, 202);
 		} catch (err: any) {
 			return errorResponse(err?.message ?? String(err), 400);
 		}

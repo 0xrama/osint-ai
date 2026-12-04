@@ -75,6 +75,7 @@ describe("provider resolution", () => {
     expect(() => resolveProvider({ provider: "local-codex" })).toThrow(
       'Unknown LLM provider "local-codex". Use "openai", "claude-code", "codex-cli", "pi", or "antigravity".',
     );
+    expect(() => resolveProvider({ provider: "constructor" })).toThrow('Unknown LLM provider "constructor"');
   });
 });
 

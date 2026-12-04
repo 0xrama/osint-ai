@@ -123,20 +123,25 @@ export function extractReportBrief(content: string, structured?: StructuredFindi
 	return stripMarkdown(brief);
 }
 
+/** Keep primary observations in place and append only new identities or sources. */
+function appendUnseen<T>(primary: T[], extra: T[], keyOf: (item: T) => string): T[] {
+	const seen = new Set(primary.map(keyOf));
+	const merged = [...primary];
+	for (const item of extra) {
+		const key = keyOf(item);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		merged.push(item);
+	}
+	return merged;
+}
+
 /** Merge a secondary GitHub pass into the primary one (alt-lead loop closure). */
 function mergeGitHubPass(primary: GitHubPassResult | undefined, extra: GitHubPassResult): GitHubPassResult {
 	if (!primary) return extra;
-	const seen = new Set(primary.identities.map((i) => i.login.toLowerCase()));
-	const identities = [...primary.identities];
-	for (const id of extra.identities) {
-		const key = id.login.toLowerCase();
-		if (seen.has(key)) continue;
-		seen.add(key);
-		identities.push(id);
-	}
 	return {
 		queried: [...new Set([...primary.queried, ...extra.queried])],
-		identities,
+		identities: appendUnseen(primary.identities, extra.identities, (i) => i.login.toLowerCase()),
 		rateLimited: primary.rateLimited || extra.rateLimited,
 	};
 }
@@ -144,20 +149,6 @@ function mergeGitHubPass(primary: GitHubPassResult | undefined, extra: GitHubPas
 /** Merge a secondary web sweep (seeded on a Twitter alt lead) into the primary
  *  sweep result, so the single render/corroboration path sees the whole graph. */
 function mergeWebSweep(primary: WebSweepResult, extra: WebSweepResult): WebSweepResult {
-	const emails = new Set(primary.identifiers.emails);
-	for (const e of extra.identifiers.emails) emails.add(e);
-
-	const seenHandles = new Set(
-		primary.identifiers.socialHandles.map((h) => `${h.platform}:${h.handle.toLowerCase()}`),
-	);
-	const socialHandles = [...primary.identifiers.socialHandles];
-	for (const h of extra.identifiers.socialHandles) {
-		const key = `${h.platform}:${h.handle.toLowerCase()}`;
-		if (seenHandles.has(key)) continue;
-		seenHandles.add(key);
-		socialHandles.push(h);
-	}
-
 	const mergeSources = (
 		a: Record<string, string[]> = {},
 		b: Record<string, string[]> = {},
@@ -175,33 +166,20 @@ function mergeWebSweep(primary: WebSweepResult, extra: WebSweepResult): WebSweep
 		...(primary.bridgeEvidence ?? {}),
 	};
 	for (const [owner, entries] of Object.entries(extra.bridgeEvidence ?? {})) {
-		const existing = bridgeEvidence[owner] ?? [];
-		const bridgeKey = (e: (typeof entries)[number]) => `${e.url}|${e.target ?? ""}|${e.kind ?? ""}|${e.anchorTarget ?? ""}`;
-		const seenKeys = new Set(existing.map(bridgeKey));
-		const merged = [...existing];
-		for (const e of entries) {
-			const key = bridgeKey(e);
-			if (seenKeys.has(key)) continue;
-			seenKeys.add(key);
-			merged.push(e);
-		}
-		bridgeEvidence[owner] = merged;
-	}
-
-	const seenCandidates = new Set(primary.candidates.map((c) => c.url));
-	const candidates = [...primary.candidates];
-	for (const c of extra.candidates) {
-		if (seenCandidates.has(c.url)) continue;
-		seenCandidates.add(c.url);
-		candidates.push(c);
+		bridgeEvidence[owner] = appendUnseen(bridgeEvidence[owner] ?? [], entries,
+			(e) => `${e.url}|${e.target ?? ""}|${e.kind ?? ""}|${e.anchorTarget ?? ""}`);
 	}
 
 	return {
 		username: primary.username,
 		queries: [...new Set([...primary.queries, ...extra.queries])],
 		searchResultCount: primary.searchResultCount + extra.searchResultCount,
-		candidates,
-		identifiers: { emails: [...emails], socialHandles },
+		candidates: appendUnseen(primary.candidates, extra.candidates, (c) => c.url),
+		identifiers: {
+			emails: [...new Set([...primary.identifiers.emails, ...extra.identifiers.emails])],
+			socialHandles: appendUnseen(primary.identifiers.socialHandles, extra.identifiers.socialHandles,
+				(h) => `${h.platform}:${h.handle.toLowerCase()}`),
+		},
 		identifierSources: {
 			emails: mergeSources(primary.identifierSources?.emails, extra.identifierSources?.emails),
 			handles: mergeSources(primary.identifierSources?.handles, extra.identifierSources?.handles),
@@ -408,6 +386,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 	const { username, years, web, twitter: useTwitter, dataDir, candidate } = opts;
 	const log = callbacks.onProgress ?? (() => {});
 	const status = callbacks.onStatus ?? (() => {});
+	const progress = (msg: string) => { status(msg); log(msg); };
 
 	// ── Scan-wide abort bookkeeping (cancel / deadline / budgets) ──
 	// A pass that hits a limit throws ScanAbortedError from some network/LLM
@@ -424,6 +403,11 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 		// control is stopped — per-item catches may swallow the typed error.
 		if (control.aborted) return new ScanAbortedError(control.abortReason ?? "cancelled");
 		return null;
+	};
+	const recordFailure = (pass: string, label: string, prefix: string, err: unknown): void => {
+		const message = (err as { message?: string } | null)?.message;
+		log(`${prefix}: ${message ?? err}`);
+		ledger.record(pass, label, isRateLimitError(err) ? "rate-limited" : "failed", message ?? String(err));
 	};
 	const noteAbort = (err: ScanAbortedError): void => {
 		if (aborted) return;
@@ -442,26 +426,16 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 		}
 		try {
 			const out = await fn();
-			// A pass whose internal catches swallowed the abort can "return"
-			// nullish after the scan died. A real result is kept (its work
-			// completed); a nullish one is the abort wearing a disguise.
-			if (out === undefined || out === null) {
-				const late = asAbort(null);
-				if (late) {
-					noteAbort(late);
-					ledger.record(pass, label, coverageStatusFromAbort(late.reason), late.message);
-					return undefined;
-				}
-			}
+			// Keep completed results; a nullish result may hide a swallowed abort.
+			const late = out == null ? asAbort(null) : null;
+			if (late) throw late;
 			return out;
 		} catch (err) {
 			const abort = asAbort(err);
-			if (abort) {
-				noteAbort(abort);
-				ledger.record(pass, label, coverageStatusFromAbort(abort.reason), abort.message);
-				return undefined;
-			}
-			throw err;
+			if (!abort) throw err;
+			noteAbort(abort);
+			ledger.record(pass, label, coverageStatusFromAbort(abort.reason), abort.message);
+			return undefined;
 		}
 	};
 
@@ -506,7 +480,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 		log(`\n🔎 Deterministic web sweep for u/${username}`);
 		webSweep = await guard("sweep", SWEEP_LABEL, async () => {
 			try {
-				const result = await runDeterministicWebSweep(username, (msg) => { status(msg); log(msg); });
+				const result = await runDeterministicWebSweep(username, progress);
 				if (result) {
 					log(`[web-sweep] ${result.identifiers.emails.length} email(s), ${result.identifiers.socialHandles.length} handle(s), ${Object.keys(result.bridgeEvidence ?? {}).length} bridge lead(s) captured as ground truth.`);
 				}
@@ -527,8 +501,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 			} catch (err: any) {
 				const abort = asAbort(err);
 				if (abort) throw abort;
-				log(`[web-sweep] Failed (continuing without ground-truth leads): ${err?.message ?? err}`);
-				ledger.record("sweep", SWEEP_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
+				recordFailure("sweep", SWEEP_LABEL, "[web-sweep] Failed (continuing without ground-truth leads)", err);
 				return undefined;
 			}
 		});
@@ -572,7 +545,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 			// Twitter pointing back to the audited username.
 			const seeds = [username, ...topTierHandles()];
 			status(`🐙 GitHub identity pass over ${seeds.length} handle(s)...`);
-			gitHub = await runGitHubPass(seeds, {}, (msg) => { status(msg); log(msg); });
+			gitHub = await runGitHubPass(seeds, {}, progress);
 			ledger.record(
 				"github",
 				GITHUB_LABEL,
@@ -587,8 +560,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 		} catch (err: any) {
 			const abort = asAbort(err);
 			if (abort) throw abort;
-			log(`[github-pass] Failed (continuing without GitHub leads): ${err?.message ?? err}`);
-			ledger.record("github", GITHUB_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
+			recordFailure("github", GITHUB_LABEL, "[github-pass] Failed (continuing without GitHub leads)", err);
 			return "";
 		}
 	};
@@ -616,7 +588,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 						? new Date(webSweep.redditProfile.createdUtc * 1000).toISOString()
 						: undefined,
 				},
-				(msg) => { status(msg); log(msg); },
+				progress,
 			);
 			const profiles = twitter.results.filter((r) => r.profile).length;
 			const alts = twitter.results.reduce((n, r) => n + r.altCandidates.length, 0);
@@ -632,8 +604,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 		} catch (err: any) {
 			const abort = asAbort(err);
 			if (abort) throw abort;
-			log(`[twitter-pass] Failed (continuing without Twitter leads): ${err?.message ?? err}`);
-			ledger.record("twitter", TWITTER_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
+			recordFailure("twitter", TWITTER_LABEL, "[twitter-pass] Failed (continuing without Twitter leads)", err);
 			return "";
 		}
 	};
@@ -652,7 +623,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 		let archive = "";
 		try {
 			status(`📡 Username existence probes over ${Math.min(3, probeSeeds.length)} handle(s)...`);
-			existenceProbes = await runExistenceProbes(probeSeeds, {}, (msg) => { status(msg); log(msg); });
+			existenceProbes = await runExistenceProbes(probeSeeds, {}, progress);
 			const hits = existenceProbes.probes.filter((p) => p.outcome === "exists").length;
 			const absent = existenceProbes.probes.filter((p) => p.outcome === "absent").length;
 			const unknown = existenceProbes.probes.filter((p) => p.outcome === "unknown").length;
@@ -680,12 +651,11 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 				ledger.notChecked("archive", ARCHIVE_LABEL, `scan stopped (${abort.reason}) before this pass`);
 				throw abort;
 			}
-			log(`[probes] Existence probes failed (continuing): ${err?.message ?? err}`);
-			ledger.record("probes", PROBES_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
+			recordFailure("probes", PROBES_LABEL, "[probes] Existence probes failed (continuing)", err);
 		}
 		try {
 			status(`🕰️ Wayback archive pass over top handle(s)...`);
-			archivePass = await runArchivePass(probeSeeds, {}, (msg) => { status(msg); log(msg); });
+			archivePass = await runArchivePass(probeSeeds, {}, progress);
 			// A CDX query that errored says nothing about whether the URL was
 			// archived — it is an UNCHECKED URL, not an empty one. Only a run whose
 			// queries were all answered may claim checked-empty.
@@ -711,8 +681,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 		} catch (err: any) {
 			const abort = asAbort(err);
 			if (abort) throw abort;
-			log(`[archive] Archive pass failed (continuing): ${err?.message ?? err}`);
-			ledger.record("archive", ARCHIVE_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
+			recordFailure("archive", ARCHIVE_LABEL, "[archive] Archive pass failed (continuing)", err);
 		}
 		return { probes, archive };
 	};
@@ -757,7 +726,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 
 			// GitHub: probe the alt leads for real-name / commit-email leaks.
 			try {
-				const extraGh = await runGitHubPass(altLeadHandles, {}, (msg) => { status(msg); log(msg); });
+				const extraGh = await runGitHubPass(altLeadHandles, {}, progress);
 				if (extraGh.identities.length > 0) {
 					gitHub = mergeGitHubPass(gitHub, extraGh);
 					ghCtxExtra = renderGitHubContextForPrompt(extraGh, username);
@@ -776,7 +745,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 				for (const lead of altLeadHandles) {
 					if (aborted) break;
 					try {
-						const extraSweep = await runDeterministicWebSweep(lead, (msg) => { status(msg); log(msg); }, { maxRounds: 1 });
+						const extraSweep = await runDeterministicWebSweep(lead, progress, { maxRounds: 1 });
 						webSweep = webSweep ? mergeWebSweep(webSweep, extraSweep) : extraSweep;
 						loopLeads += extraSweep ? extraSweep.identifiers.emails.length + extraSweep.identifiers.socialHandles.length : 0;
 					} catch (err: any) {
@@ -889,10 +858,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 	} else if (local) {
 		const deep = await guard("deep", DEEP_LABEL, async () => {
 			log(`\n🔬 Multi-Agent Deep Analysis: ${local.posts.length} posts + ${local.comments.length} comments\n`);
-			const result = await runDeepAnalysis(username, local.posts, local.comments, candidate, (msg) => {
-				status(msg);
-				log(msg);
-			}, {
+			const result = await runDeepAnalysis(username, local.posts, local.comments, candidate, progress, {
 				web: opts.web,
 				webContextText,
 				subAgentLeadsText,
@@ -1001,8 +967,7 @@ async function runAuditWithControl(opts: AuditOptions, callbacks: AuditCallbacks
 					noteAbort(abort);
 					ledger.record("findings", FINDINGS_LABEL, coverageStatusFromAbort(abort.reason), abort.message);
 				} else {
-					log(`[findings] Structured extraction failed: ${err?.message ?? err}`);
-					ledger.record("findings", FINDINGS_LABEL, isRateLimitError(err) ? "rate-limited" : "failed", err?.message ?? String(err));
+					recordFailure("findings", FINDINGS_LABEL, "[findings] Structured extraction failed", err);
 				}
 			}
 		} else if (!structured) {

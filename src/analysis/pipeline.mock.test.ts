@@ -629,6 +629,34 @@ describe("mock end-to-end runAudit", () => {
   });
 });
 
+test("deep analysis consolidates seven chunks in the same two-round batches", async () => {
+  const { runDeepAnalysis, MAX_ITEMS_PER_AGENT_CHUNK } = await import("./deep-analysis.ts");
+  const count = 6 * MAX_ITEMS_PER_AGENT_CHUNK + 1;
+  // Deleted authors with available bodies are pinned into all three domains.
+  const comments = Array.from({ length: count }, (_, i) => ({
+    id: `chunkfixture${i}`, author: "[deleted]", subreddit: "fixture",
+    created_utc: 1_700_000_000 + i, body: "Text remains after the author was deleted.",
+  }));
+  const previousCap = process.env.DEEP_MAX_ITEMS_PER_DOMAIN;
+  process.env.DEEP_MAX_ITEMS_PER_DOMAIN = String(count);
+  const progress: string[] = [];
+  const start = llmCalls.length;
+  try {
+    const result = await runDeepAnalysis(USERNAME, [], comments, undefined, (message) => progress.push(message));
+    expect(result.subAgentResults.map((r) => [r.itemCount, r.chunkCount])).toEqual(Array(3).fill([count, 7]));
+    for (const { label } of result.subAgentResults) {
+      expect(progress.filter((line) => line.includes(`${label}: Consolidating`)).map((line) => line.split("round ")[1])).toEqual([
+        "1, batch 1/2...", "1, batch 2/2...", "2, batch 1/1...",
+      ]);
+    }
+    // Seven chunk calls and three consolidation calls per domain.
+    expect(llmCalls.slice(start).filter((call) => call.role === "subagent")).toHaveLength(30);
+  } finally {
+    if (previousCap === undefined) delete process.env.DEEP_MAX_ITEMS_PER_DOMAIN;
+    else process.env.DEEP_MAX_ITEMS_PER_DOMAIN = previousCap;
+  }
+});
+
 /* ── Second scenario: the Twitter toggle + the live-agent fallback ──────────
  *
  * These are the two branches of runAudit that had never executed in a test:

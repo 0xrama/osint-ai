@@ -37,8 +37,9 @@
  * Adapted from the "deanonymizer" reference project's link-follower.
  */
 
-import { activeRunControl, combineSignals, throwIfScanAborted } from "../runtime/run-control.ts";
+import { throwIfScanAborted } from "../runtime/run-control.ts";
 import { ioConcurrency, mapPool } from "./concurrency.ts";
+import { beginScanHop } from "./net-pass-plumbing.ts";
 
 const MAX_BYTES = 2_000_000;
 const TIMEOUT_MS = 10_000;
@@ -329,21 +330,14 @@ async function fetchRaw(
 ): Promise<{ html: string; text: string } | null> {
   let current = url;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const controller = new AbortController();
-    // The deadline starts BEFORE the destination check: resolution is an
-    // outbound lookup that can hang on a slow resolver, so it must share the
-    // hop's clock rather than run unbounded ahead of it. It then spans the
-    // request and the body read, and is cleared only when the hop is finished.
-    const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? TIMEOUT_MS);
-    // Each hop is one outbound request against the scan budget, and the hop's
-    // signal is combined with the scan's so a cancel/deadline aborts it.
-    const runControl = activeRunControl();
-    const combined = combineSignals(controller.signal, runControl?.signal);
+    // The hop scope starts before the destination check so the deadline spans
+    // resolution (which can hang on a slow resolver), the request AND the body
+    // read; it is released only when the hop finishes.
+    const hopScope = beginScanHop(current, deps.timeoutMs ?? TIMEOUT_MS);
     try {
-      runControl?.acquireOutbound(current);
       // Each hop is its own destination: the host the URL names AND the
       // addresses it resolves to. Redirects are followed BY HAND for this.
-      if (!(await isAllowedDestination(current, { ...deps, signal: controller.signal }))) {
+      if (!(await isAllowedDestination(current, { ...deps, signal: hopScope.hopSignal }))) {
         return null; // includes "resolver did not answer before the deadline"
       }
 
@@ -352,7 +346,7 @@ async function fetchRaw(
           "User-Agent": UA,
           Accept: "text/html,text/plain;q=0.9,*/*;q=0.1",
         },
-        signal: combined.signal,
+        signal: hopScope.requestSignal,
         redirect: "manual",
       }).catch((err) => {
         throwIfScanAborted(err);
@@ -368,21 +362,20 @@ async function fetchRaw(
         } catch {
           return null;
         }
-        continue; // finally clears this hop's timer
+        continue; // finally ends this hop's scope
       }
 
       if (!res.ok) return null;
       const ct = res.headers.get("content-type") ?? "";
       if (!/text\/(html|plain)/i.test(ct)) return null;
 
-      const html = await readBody(res, controller.signal);
+      const html = await readBody(res, hopScope.hopSignal);
       return html === null ? null : { html, text: extractText(html) };
     } catch (err) {
       throwIfScanAborted(err);
       return null;
     } finally {
-      combined.dispose();
-      clearTimeout(timer);
+      hopScope.end();
     }
   }
   return null; // redirect chain longer than MAX_REDIRECTS

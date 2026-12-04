@@ -116,13 +116,6 @@ export interface IdentityGraphInput {
   corpusTexts?: Array<{ text: string; permalink?: string }>;
 }
 
-/** Platform plumbing ("github", "download", …) must never become graph nodes:
- * a node named `github` would word-match on every page and manufacture fake
- * edges wholesale. */
-function isReservedKey(key: string): boolean {
-  return isSeededHandleWord(key);
-}
-
 /* ────────────────────────────────────────────────────────────────────────
  * Small utilities
  * ──────────────────────────────────────────────────────────────────────── */
@@ -279,9 +272,12 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
   for (const r of ranked) primaryDisplay.set(normalizeHandleKey(r.handle), r.handle);
 
   /* ── 3. Handle nodes (reserved-word hygiene, audited username exempt) ─ */
+  // Platform plumbing ("github", "download", …) must never become graph
+  // nodes: a node named `github` would word-match on every page and
+  // manufacture fake edges wholesale (isSeededHandleWord = the shared list).
   const handleNodes = new Map<string, IdentityGraphNode>();
   for (const [key, b] of buckets) {
-    if (isReservedKey(key) && key !== auditedKey) continue;
+    if (isSeededHandleWord(key) && key !== auditedKey) continue;
     let display = primaryDisplay.get(key);
     if (!display || !b.variants.includes(display)) {
       // Most-seen bucket variant; ties break lexicographically (determinism).
@@ -425,7 +421,7 @@ export function buildIdentityGraph(input: IdentityGraphInput): IdentityGraph {
   // over every spelling variant; URL fragments (/handle/i/x) never match.
   if (input.corpusTexts?.length) {
     for (const [key, node] of handleNodes) {
-      if (key === auditedKey || key === externalMatchKey || key.length < 4 || isReservedKey(key)) continue;
+      if (key === auditedKey || key === externalMatchKey || key.length < 4 || isSeededHandleWord(key)) continue;
       const variants = buckets.get(key)?.variants ?? [node.value];
       const evidence: string[] = [];
       for (const item of input.corpusTexts) {
@@ -586,6 +582,24 @@ export function hasUnlinkedUsernameMatch(graph: IdentityGraph, username: string)
   return graph.nodes.some((n) => n.id === id) && !graph.persons.some((p) => p.isSubject && p.handleNodes.includes(id));
 }
 
+/** Shared renderer prologue: the subject person + an id→node index. null when
+ *  the graph holds nothing beyond the audited username (both renderers emit
+ *  "" in that case). */
+function subjectView(
+  graph: IdentityGraph,
+): { subject: PersonEntity; nodeById: Map<string, IdentityGraphNode> } | null {
+  if (graph.nodes.length <= 1) return null;
+  const subject = graph.persons.find((p) => p.isSubject);
+  if (!subject) return null;
+  return { subject, nodeById: new Map(graph.nodes.map((n) => [n.id, n])) };
+}
+
+/** `value (platforms)` label for a handle node — the prompt renderer's form. */
+function handleLabel(nodeById: Map<string, IdentityGraphNode>, id: string): string {
+  const n = nodeById.get(id);
+  return n ? `${n.value} (${n.platforms.join("/") || "unknown"})` : id;
+}
+
 function shortValue(id: string, nodeById: Map<string, IdentityGraphNode>): string {
   return nodeById.get(id)?.value ?? id;
 }
@@ -613,10 +627,9 @@ function currentIdentityFirst(person: PersonEntity, edges: IdentityGraphEdge[]):
  * username (nothing to say).
  */
 export function renderIdentityGraphBlock(graph: IdentityGraph, username: string): string {
-  if (graph.nodes.length <= 1) return "";
-  const subject = graph.persons.find((p) => p.isSubject);
-  if (!subject) return "";
-  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const view = subjectView(graph);
+  if (!view) return "";
+  const { subject, nodeById } = view;
   const memberSet = new Set(subject.handleNodes.concat(subject.emailNodes, subject.nameNodes));
   const internalEdges = graph.edges.filter((e) => memberSet.has(e.from) && memberSet.has(e.to));
 
@@ -684,27 +697,16 @@ export function renderIdentityGraphBlock(graph: IdentityGraph, username: string)
  * empty string injects nothing and wastes no prompt budget.
  */
 export function renderIdentityGraphContextForPrompt(graph: IdentityGraph, username: string): string {
-  if (graph.nodes.length <= 1) return "";
-  const subject = graph.persons.find((p) => p.isSubject);
-  if (!subject) return "";
-  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const view = subjectView(graph);
+  if (!view) return "";
+  const { subject, nodeById } = view;
 
-  const handles = currentIdentityFirst(subject, graph.edges).map((id) => {
-    const n = nodeById.get(id);
-    return n ? `${n.value} (${n.platforms.join("/") || "unknown"})` : id;
-  });
+  const handles = currentIdentityFirst(subject, graph.edges).map((id) => handleLabel(nodeById, id));
   const emails = subject.emailNodes.map((id) => nodeById.get(id)?.value ?? id);
   const names = subject.nameNodes.map((id) => nodeById.get(id)?.value ?? id);
   const namesakes = graph.persons
     .filter((p) => !p.isSubject)
-    .map((p) =>
-      p.handleNodes
-        .map((id) => {
-          const n = nodeById.get(id);
-          return n ? `${n.value} (${n.platforms.join("/") || "unknown"})` : id;
-        })
-        .join(", "),
-    );
+    .map((p) => p.handleNodes.map((id) => handleLabel(nodeById, id)).join(", "));
 
   const lines: string[] = [];
   lines.push("IDENTITY GRAPH (deterministic candidate groups, not verified identities):");

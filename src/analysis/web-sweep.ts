@@ -206,24 +206,14 @@ function mentionsSeed(
   return haystack.includes(needle);
 }
 
-/** Extract up to N short snippets of `text` surrounding each occurrence of
- * `handle` as a STANDALONE TOKEN (canonical rule: handleTokenSource — `@handle`
- * and `u/handle` count; URL fragments (`/handle/i/`, `id=handle`) and
- * neighbouring handles (`old-handle`, `handle-01`) do not). Only visible,
- * standalone references (badges, inline text, @-mentions) are a stale-badge
- * signal; links to a profile are detected separately, by URL shape. */
-function extractMentions(text: string, handle: string, max = 3): string[] {
-  const re = new RegExp(handleTokenSource(handle), "gi");
-  const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null && out.length < max) {
-    const matchIdx = m.index + m[1].length + (m[2]?.length ?? 0);
-    const start = Math.max(0, matchIdx - 60);
-    const end = Math.min(text.length, matchIdx + handle.length + 60);
-    const snippet = text.slice(start, end).replace(/\s+/g, " ").trim();
-    out.push(start > 0 ? `…${snippet}…` : snippet);
-  }
-  return out;
+/** Snippet around the first standalone mention; profile links are checked separately. */
+function firstMention(text: string, handle: string): string | null {
+  const match = new RegExp(handleTokenSource(handle), "i").exec(text);
+  if (!match) return null;
+  const index = match.index + match[1].length + (match[2]?.length ?? 0);
+  const start = Math.max(0, index - 60);
+  const snippet = text.slice(start, index + handle.length + 60).replace(/\s+/g, " ").trim();
+  return start > 0 ? `…${snippet}…` : snippet;
 }
 
 /**
@@ -306,8 +296,8 @@ function detectBridgesOnPage(
   // their page. That observation already belongs to the linked account lead.
   const visibleText = anchors.reduce((body, a) => body.replaceAll(a.snippet, " "), text);
   for (const h of targets) {
-    const mentions = extractMentions(visibleText, h);
-    if (mentions.length > 0) out.push({ url: pageUrl, snippet: mentions[0], target: h });
+    const snippet = firstMention(visibleText, h);
+    if (snippet !== null) out.push({ url: pageUrl, snippet, target: h });
   }
   for (const ab of anchors) {
     out.push({
@@ -332,24 +322,21 @@ function detectBridgesOnPage(
 /**
  * Merge a page's detected entries into the evidence map — deduped by page +
  * target + kind, so re-checking a page with a grown known-handle set never
- * duplicates an edge. Returns the entries actually added.
+ * duplicates an edge.
  */
 function mergeBridgeEvidence(
   bridgeEvidence: Map<string, BridgeEvidenceEntry[]>,
   c: CandidateProfile,
   entries: BridgeEvidenceEntry[],
-): BridgeEvidenceEntry[] {
-  if (!c.ownerHandle || entries.length === 0) return [];
+): void {
+  if (!c.ownerHandle || entries.length === 0) return;
   const key = c.ownerHandle.toLowerCase();
   const existing = bridgeEvidence.get(key) ?? [];
-  const added: BridgeEvidenceEntry[] = [];
   for (const e of entries) {
     if (existing.some((x) => x.url === e.url && x.target === e.target && x.kind === e.kind && x.anchorTarget === e.anchorTarget)) continue;
     existing.push(e);
-    added.push(e);
   }
   bridgeEvidence.set(key, existing);
-  return added;
 }
 
 /** Link aggregators: pages built purely to enumerate someone's identities.
@@ -718,15 +705,12 @@ export async function runDeterministicWebSweep(
   const snowballSeeds: string[] = [];
   let scrapedCount = 0;
 
-  // ── Phase 0: the audited account's own Reddit profile bio ──
-  // (A real fetched page → feeds extraction.)
-  let redditProfile: WebSweepResult["redditProfile"];
-  const about = await doRedditAbout(username);
-  if (about) {
-    redditProfile = about;
-    scrapedPages.push({ source: `https://www.reddit.com/user/${username}`, text: `=== reddit profile u/${username} ===\n${about.text}` });
+  const redditProfile = (await doRedditAbout(username)) ?? undefined;
+  if (redditProfile) {
+    const { text, createdUtc } = redditProfile;
+    scrapedPages.push({ source: `https://www.reddit.com/user/${username}`, text: `=== reddit profile u/${username} ===\n${text}` });
     onProgress?.(
-      `[web-sweep] Reddit profile bio captured (${about.text.length} chars${about.createdUtc ? `, cake day ${new Date(about.createdUtc * 1000).toISOString().slice(0, 10)}` : ""}).`,
+      `[web-sweep] Reddit profile bio captured (${text.length} chars${createdUtc ? `, cake day ${new Date(createdUtc * 1000).toISOString().slice(0, 10)}` : ""}).`,
     );
   }
 
@@ -757,8 +741,8 @@ export async function runDeterministicWebSweep(
       for (const r of settled[i]) {
         // Count search results for reporting, but do NOT store the snippet
         // text — snippets are not read pages and must not feed extraction.
-        if (r?.url) searchResultsSeen++;
         if (!r?.url) continue;
+        searchResultsSeen++;
         const norm = r.url.replace(/\/$/, "");
         if (
           mentionsSeed(r.title, r.description, r.url, seed) &&
@@ -793,12 +777,11 @@ export async function runDeterministicWebSweep(
     const knownHandles = [username, ...roundSeeds];
     const limit = ioConcurrency();
 
-    const claim = (queue: Iterable<CandidateProfile>, onlyPrimaries: boolean): CandidateProfile[] => {
+    const claim = (queue: Iterable<CandidateProfile>): CandidateProfile[] => {
       const batch: CandidateProfile[] = [];
       for (const c of queue) {
         if (scrapedCount >= maxScrapes) break;
         if (c.scraped) continue;
-        if (onlyPrimaries && c.origin === "chase") continue;
         c.scraped = true;
         scrapedCount++;
         batch.push(c);
@@ -855,15 +838,10 @@ export async function runDeterministicWebSweep(
       }
     };
 
-    await runBatch(claim(candidateMap.values(), true));
-    // Drain the chase queue within the remaining budget. Chased pages can
-    // enqueue more chases, so keep claiming until nothing is left or the
-    // budget is spent.
-    while (scrapedCount < maxScrapes) {
-      const batch = claim(chaseQueue, false);
-      if (batch.length === 0) break;
-      await runBatch(batch);
-    }
+    await runBatch(claim(candidateMap.values()));
+    // One chase batch is enough: only primary pages can enqueue links.
+    const chased = scrapedCount < maxScrapes ? claim(chaseQueue) : [];
+    if (chased.length) await runBatch(chased);
   }
 
   /** Pages whose scrape failed get consumed silently; chase items also live in
@@ -874,7 +852,7 @@ export async function runDeterministicWebSweep(
   const round1 = buildQueries(username);
   onProgress?.(`[web-sweep] Round 1: ${round1.length} platform-targeted searches for "${username}"...`);
   await runSearchRound(username, round1);
-  onProgress?.(`[web-sweep] Scraping candidates (budget ${maxScrapes}, ${[...candidateMap.values()].length} found so far)...`);
+  onProgress?.(`[web-sweep] Scraping candidates (budget ${maxScrapes}, ${candidateMap.size} found so far)...`);
   const seededHandles = new Set([normalizeHandleKey(username)]);
   await scrapeWithBudget([]);
 
@@ -937,11 +915,11 @@ export async function runDeterministicWebSweep(
       onProgress?.(
         `[web-sweep] 🔑 Bridge owner handles discovered (candidate links; verify ownership): [${bridgeOwnerSeeds.join(", ")}]`,
       );
-      const before = new Set(candidateMap.keys());
+      const before = candidateMap.size;
       for (const seed of bridgeOwnerSeeds) {
         await runSearchRound(seed, buildBridgeOwnerQueries(seed));
       }
-      const fresh = [...candidateMap.keys()].filter((k) => !before.has(k)).length;
+      const fresh = candidateMap.size - before;
       if (fresh > 0) onProgress?.(`[web-sweep] Bridge-owner search found ${fresh} new candidate(s).`);
     }
 
@@ -950,29 +928,14 @@ export async function runDeterministicWebSweep(
       onProgress?.(
         `[web-sweep] Round 2 (snowball): ${bridgeOwnerSeeds.length} bridge-owner(s) + ${newHandleSeeds.length} handle seed(s) [${newHandleSeeds.join(", ")}]${emailSeeds.length > 0 ? ` + ${emailSeeds.length} email seed(s)` : ""}${driftSeeds.length > 0 ? ` + ${driftSeeds.length} drift-variant seed(s) [${driftSeeds.join(", ")}]` : ""}...`,
       );
-      const before = new Set(candidateMap.keys());
-      for (const seed of newHandleSeeds) {
-        await runSearchRound(seed, buildSeedQueries(seed, "handle"));
+      const before = candidateMap.size;
+      for (const [kind, seeds] of [["handle", newHandleSeeds], ["email", emailSeeds], ["handle", driftSeeds]] as const) {
+        for (const seed of seeds) await runSearchRound(seed, buildSeedQueries(seed, kind));
       }
-      for (const email of emailSeeds) {
-        await runSearchRound(email, buildSeedQueries(email, "email"));
-      }
-      // Drift-variant queries flow through runSearchRound like any other
-      // seed — no extra scrape budget, they only add candidates + mention
-      // targets (finalKnown below picks them up via snowballSeeds).
-      for (const seed of driftSeeds) {
-        await runSearchRound(seed, buildSeedQueries(seed, "handle"));
-      }
-      const fresh = [...candidateMap.keys()].filter((k) => !before.has(k)).length;
+      const fresh = candidateMap.size - before;
       if (fresh > 0) onProgress?.(`[web-sweep] Snowball found ${fresh} new candidate(s).`);
-      for (const s of newHandleSeeds) seededHandles.add(normalizeHandleKey(s));
-      // Bridge targets: the audited username + bridge owners + every handle
-      // seed (hygiene-filtered — reserved words never become mention targets).
-      await scrapeWithBudget([
-        username,
-        ...bridgeOwnerSeeds,
-        ...newHandleSeeds.filter((s) => !isSeededHandleWord(s)),
-      ]);
+      // scrapeWithBudget adds the audited username to these vetted targets.
+      await scrapeWithBudget([...bridgeOwnerSeeds, ...newHandleSeeds]);
     }
 
     // Custom-domain emails: each non-free-mail domain is a site the person

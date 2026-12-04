@@ -26,8 +26,9 @@
  */
 
 import { ioConcurrency, mapPool } from "./concurrency.ts";
+import { dedupePassHandles, pushDefinedFields, scanFetch } from "./net-pass-plumbing.ts";
 import { isContentlessEmail } from "./text-heuristics.ts";
-import { activeRunControl, combineSignals, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
+import { ScanAbortedError } from "../runtime/run-control.ts";
 
 export interface GitHubCommitAuthor {
   name: string;
@@ -79,43 +80,30 @@ const TIMEOUT_MS = 10_000;
  * (john.doe, john_doe) are simply not GitHub logins — skip them pre-flight. */
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 
-function headers(): Record<string, string> {
-  return {
-    "User-Agent": UA,
-    Accept: "application/vnd.github+json",
-    // Optional: unauth is 60 req/h; a token makes the pass robust on big sweeps.
-    ...(process.env.GITHUB_TOKEN
-      ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
-      : {}),
-  };
-}
-
+/** DI seam + response shape for the GitHub REST API. Never throws — null on
+ *  failure (a scan abort escapes via scanFetch; 404 is a normal outcome). */
 async function ghGet(
   url: string,
 ): Promise<{ status: number; json: any } | null> {
-  // Scan-budget seam: each GitHub REST call is one outbound request, and the
-  // request carries the scan signal so a cancel/deadline aborts it.
-  const runControl = activeRunControl();
-  runControl?.acquireOutbound(url);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  const combined = combineSignals(controller.signal, runControl?.signal);
-  try {
-    const res = await fetch(url, { headers: headers(), signal: combined.signal });
-    if (res.status === 404) return { status: 404, json: null };
-    if (!res.ok) return { status: res.status, json: null };
-    return { status: res.status, json: await res.json() };
-  } catch (err) {
-    // An aborted scan must stop the pass, not degrade into "handle absent".
-    throwIfScanAborted(err);
-    return null;
-  } finally {
-    combined.dispose();
-    clearTimeout(timer);
-  }
+  // Optional token: unauth is 60 req/h; a token makes the pass robust on big sweeps.
+  return scanFetch(
+    url,
+    {
+      ua: UA,
+      timeoutMs: TIMEOUT_MS,
+      headers: {
+        Accept: "application/vnd.github+json",
+        ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
+      },
+      fallback: null,
+    },
+    async (res) => {
+      if (res.status === 404) return { status: 404, json: null };
+      if (!res.ok) return { status: res.status, json: null };
+      return { status: res.status, json: await res.json() };
+    },
+  );
 }
-
-
 
 /** Pure: filter raw GitHub commit objects down to those confirmed authored by
  *  `login` via the commit's resolved GitHub `author.login`. Collaborator / bot /
@@ -280,16 +268,9 @@ export async function runGitHubPass(
   const maxSeeds = opts.maxSeeds ?? 8;
   const reposPerUser = opts.reposPerUser ?? 3;
 
-  // Dedupe case-insensitively, keep the most lowercase-shaped variant seen
-  // (GitHub logins are case-insensitive; the API canonicalizes for us anyway).
-  const seen = new Map<string, string>();
-  for (const raw of seeds) {
-    const h = raw.replace(/^@/, "").trim();
-    if (!LOGIN_RE.test(h)) continue;
-    const key = h.toLowerCase();
-    if (!seen.has(key)) seen.set(key, h);
-  }
-  const logins = [...seen.values()].slice(0, maxSeeds);
+  // Dedupe case-insensitively keeping the first casing seen; GitHub logins are
+  // case-insensitive and the API canonicalizes for us anyway.
+  const logins = dedupePassHandles(seeds, { max: maxSeeds, accept: (h) => LOGIN_RE.test(h) });
 
   const identities: GitHubIdentity[] = [];
   let rateLimited = false;
@@ -331,59 +312,54 @@ export async function runGitHubPass(
   // logins order afterwards to keep the identity list deterministic. A shared
   // `rateLimited` flag stops new probes as soon as GitHub pushes back, which
   // preserves the polite-stop behavior of the old sequential loop.
-  const probes = await mapPool(logins, ioConcurrency(3), async (login) => {
-    if (rateLimited || budget <= 0) return { login } as const;
+  type ProbeResult = { login: string; identity?: GitHubIdentity; pushedBack?: boolean; emailAsWritten?: string };
+  const probes = await mapPool(logins, ioConcurrency(3), async (login): Promise<ProbeResult> => {
+    if (rateLimited || budget <= 0) return { login };
     const userRes = await gatedGhGet(
       `https://api.github.com/users/${encodeURIComponent(login)}`,
     );
-    if (!userRes) return { login } as const;
+    if (!userRes) return { login };
     probed.push(login); // the request was issued, whatever the status
     if (userRes.status === 403 || userRes.status === 429) {
       rateLimited = true;
-      return { login, rateLimited: true } as const;
+      return { login, pushedBack: true };
     }
-    if (userRes.status !== 200 || !userRes.json) return { login } as const; // 404: not on GitHub
+    if (userRes.status !== 200 || !userRes.json) return { login }; // 404: not on GitHub
 
     const u = userRes.json;
+    const emailAsWritten = u.email ? String(u.email) : undefined;
     const { authors: commitAuthors, stats: commitStats } = await fetchCommitAuthors(login, reposPerUser, 8, gatedGhGet);
-    return {
-      login,
-      identity: {
-        login: String(u.login ?? login),
-        url: String(u.html_url ?? `https://github.com/${login}`),
-        name: u.name ? String(u.name) : undefined,
-        company: u.company ? String(u.company) : undefined,
-        location: u.location ? String(u.location) : undefined,
-        blog: u.blog ? String(u.blog) : undefined,
-        email: u.email ? String(u.email).toLowerCase() : undefined,
-        bio: u.bio ? String(u.bio) : undefined,
-        twitterUsername: u.twitter_username ? String(u.twitter_username) : undefined,
-        accountCreated: u.created_at ? String(u.created_at).slice(0, 10) : undefined,
-        commitAuthors,
-        commitStats,
-      } satisfies GitHubIdentity,
-      firstName: u.name ? String(u.name) : undefined,
-      firstEmail: u.email ? String(u.email) : undefined,
-      firstBlog: u.blog ? String(u.blog) : undefined,
-      commitCount: commitAuthors.length,
-      excluded: commitStats.excluded,
-    } as const;
+    const identity: GitHubIdentity = {
+      login: String(u.login ?? login),
+      url: String(u.html_url ?? `https://github.com/${login}`),
+      name: u.name ? String(u.name) : undefined,
+      company: u.company ? String(u.company) : undefined,
+      location: u.location ? String(u.location) : undefined,
+      blog: u.blog ? String(u.blog) : undefined,
+      email: emailAsWritten?.toLowerCase(),
+      bio: u.bio ? String(u.bio) : undefined,
+      twitterUsername: u.twitter_username ? String(u.twitter_username) : undefined,
+      accountCreated: u.created_at ? String(u.created_at).slice(0, 10) : undefined,
+      commitAuthors,
+      commitStats,
+    };
+    return { login, identity, emailAsWritten };
   });
 
   for (const p of probes) {
-    if ("rateLimited" in p && p.rateLimited) {
+    if (p.pushedBack) {
       onProgress?.(`[github-pass] Rate-limited by GitHub (60 req/h unauth); set GITHUB_TOKEN to raise the cap.`);
       continue;
     }
-    if (!("identity" in p) || !p.identity) continue;
+    if (!p.identity) continue;
     identities.push(p.identity);
     const leaks = [
-      p.firstName ? `name=${p.firstName}` : null,
-      p.firstEmail ? `email=${p.firstEmail}` : null,
-      p.firstBlog ? `blog=${p.firstBlog}` : null,
-      p.commitCount > 0 ? `${p.commitCount} commit identity(ies)` : null,
+      p.identity.name ? `name=${p.identity.name}` : null,
+      p.emailAsWritten ? `email=${p.emailAsWritten}` : null,
+      p.identity.blog ? `blog=${p.identity.blog}` : null,
+      p.identity.commitAuthors.length > 0 ? `${p.identity.commitAuthors.length} commit identity(ies)` : null,
     ].filter(Boolean).join(", ");
-    const excl = p.excluded > 0 ? ` (${p.excluded} collaborator/bot commit(s) excluded)` : "";
+    const excl = p.identity.commitStats.excluded > 0 ? ` (${p.identity.commitStats.excluded} collaborator/bot commit(s) excluded)` : "";
     onProgress?.(`[github-pass] ${p.login}: ✔ profile found${leaks ? ` — ${leaks}` : " (no leaked fields)"}${excl}`);
   }
 
@@ -410,27 +386,21 @@ export function gitHubIdentifiers(result: GitHubPassResult): {
   const emails = new Set<string>();
   const handles: Array<{ platform: string; handle: string; url: string }> = [];
   const seenHandle = new Set<string>();
+  const addUnique = (platform: string, handle: string, url: string): void => {
+    const key = `${platform}:${handle.toLowerCase()}`;
+    if (seenHandle.has(key)) return;
+    seenHandle.add(key);
+    handles.push({ platform, handle, url });
+  };
   for (const id of result.identities) {
     if (id.email) emails.add(id.email);
     for (const ca of id.commitAuthors) {
       if (ca.email) emails.add(ca.email.toLowerCase());
     }
     // The GitHub profile itself is a confirmed handle for this login.
-    const ghKey = `github:${id.login.toLowerCase()}`;
-    if (!seenHandle.has(ghKey)) {
-      seenHandle.add(ghKey);
-      handles.push({ platform: "github", handle: id.login, url: id.url });
-    }
+    addUnique("github", id.login, id.url);
     if (id.twitterUsername) {
-      const twKey = `x:${id.twitterUsername.toLowerCase()}`;
-      if (!seenHandle.has(twKey)) {
-        seenHandle.add(twKey);
-        handles.push({
-          platform: "x",
-          handle: id.twitterUsername,
-          url: `https://x.com/${id.twitterUsername}`,
-        });
-      }
+      addUnique("x", id.twitterUsername, `https://x.com/${id.twitterUsername}`);
     }
   }
   return { emails: [...emails], socialHandles: handles };
@@ -440,15 +410,15 @@ export function gitHubIdentifiers(result: GitHubPassResult): {
 export function renderGitHubBlock(result: GitHubPassResult): string {
   if (result.identities.length === 0) return "";
   const lines: string[] = [];
-  lines.push(`## GitHub Identity Pass`);
   lines.push(
+    `## GitHub Identity Pass`,
     `*LLM-independent GitHub REST API pass over the sweep's handles — profile fields (name/company/location/blog/email) plus git commit-author identities. ${result.queried.length} login(s) probed, ${result.identities.length} found.*${result.rateLimited ? " ⚠️ stopped early (GitHub rate limit; set GITHUB_TOKEN to raise it)" : ""}`,
+    "",
   );
-  lines.push("");
 
   for (const id of result.identities) {
     lines.push(`### [\`${id.login}\`](${id.url})`);
-    const fields: Array<[string, string | undefined]> = [
+    pushDefinedFields(lines, [
       ["Name", id.name],
       ["Company", id.company],
       ["Location", id.location],
@@ -457,10 +427,7 @@ export function renderGitHubBlock(result: GitHubPassResult): string {
       ["Twitter/X", id.twitterUsername ? `@${id.twitterUsername}` : undefined],
       ["Bio", id.bio],
       ["Account created", id.accountCreated],
-    ];
-    for (const [label, value] of fields) {
-      if (value) lines.push(`- **${label}:** ${value}`);
-    }
+    ]);
     if (id.commitAuthors.length > 0) {
       lines.push(`- **Commit-author identities** (git metadata leaks the configured real name/email; each verified as authored by this account via its GitHub login):`);
       for (const ca of id.commitAuthors.slice(0, 6)) {
@@ -489,9 +456,11 @@ export function renderGitHubContextForPrompt(result: GitHubPassResult, auditedUs
   if (withLeaks.length === 0) return "";
 
   const lines: string[] = [];
-  lines.push("=== GITHUB IDENTITY PASS (GROUND TRUTH — from the GitHub REST API, no LLM) ===");
-  lines.push("These profile fields and commit-author identities come straight from GitHub's API. They are observations about the GitHub account. Attribute them to the Reddit user only when independent evidence connects the accounts.");
-  lines.push("");
+  lines.push(
+    "=== GITHUB IDENTITY PASS (GROUND TRUTH — from the GitHub REST API, no LLM) ===",
+    "These profile fields and commit-author identities come straight from GitHub's API. They are observations about the GitHub account. Attribute them to the Reddit user only when independent evidence connects the accounts.",
+    "",
+  );
   for (const id of withLeaks) {
     lines.push(`- GitHub ${id.url}`);
     if (id.name) lines.push(`    real-name field: "${id.name}"`);
@@ -510,8 +479,6 @@ export function renderGitHubContextForPrompt(result: GitHubPassResult, auditedUs
       lines.push(`    git commit author: "${ca.name}${ca.email ? ` <${ca.email}>` : ""}" (repo ${ca.repo})`);
     }
   }
-  lines.push("");
-  lines.push("=== END GITHUB LEADS ===");
-  lines.push("");
+  lines.push("", "=== END GITHUB LEADS ===", "");
   return lines.join("\n");
 }

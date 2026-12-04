@@ -14,6 +14,27 @@
 import { promptOnce } from "../runtime/llm.ts";
 import type { DirectIdentifiers } from "./extract.ts";
 
+/* Report-wide confidence/risk badge + ordering vocabulary — the ONE definition,
+ * shared with the corroboration layer's renderer (same "low"/"medium"/"high"
+ * enum, same badges). */
+export const CONF_BADGE: Record<Finding["confidence"], string> = {
+  high: "🔴 HIGH",
+  medium: "🟡 MEDIUM",
+  low: "⚪ LOW",
+};
+
+export const RISK_BADGE: Record<StructuredFindings["overallRisk"], string> = {
+  high: "🔴 HIGH",
+  medium: "🟡 MEDIUM",
+  low: "🟢 LOW",
+};
+
+export const CONF_ORDER: Record<Finding["confidence"], number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+};
+
 export type FindingCategory =
   | "location"
   | "employer_or_school"
@@ -377,24 +398,6 @@ ${SCHEMA_HINT}`;
 
   return parseWithRepair(text, onProgress);
 }
-
-const CONF_BADGE: Record<Finding["confidence"], string> = {
-  high: "🔴 HIGH",
-  medium: "🟡 MEDIUM",
-  low: "⚪ LOW",
-};
-
-const RISK_BADGE: Record<StructuredFindings["overallRisk"], string> = {
-  high: "🔴 HIGH",
-  medium: "🟡 MEDIUM",
-  low: "🟢 LOW",
-};
-
-const CONF_ORDER: Record<Finding["confidence"], number> = {
-  high: 0,
-  medium: 1,
-  low: 2,
-};
 
 /** Render structured findings as a markdown appendix. */
 export function renderStructuredFindings(sf: StructuredFindings): string {

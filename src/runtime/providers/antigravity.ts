@@ -23,15 +23,13 @@ import { CliClientBase, buildCliPrompt, env, readTimeoutMs, runCli } from "./cli
 
 export class AntigravityClient extends CliClientBase {
   readonly label = "antigravity";
-  readonly model: string;
-  private readonly bin: string;
-  private readonly timeoutMs: number;
 
-  constructor(model: string) {
-    super();
-    this.bin = env("ANTIGRAVITY_BIN", env("AGY_BIN", "agy")).trim() || "agy";
-    this.model = model;
-    this.timeoutMs = readTimeoutMs("ANTIGRAVITY_TIMEOUT_MS", "AGY_TIMEOUT_MS");
+  constructor(model = "(antigravity default)") {
+    super({
+      model,
+      bin: env("ANTIGRAVITY_BIN", env("AGY_BIN", "agy")).trim() || "agy",
+      timeoutMs: readTimeoutMs("ANTIGRAVITY_TIMEOUT_MS", "AGY_TIMEOUT_MS"),
+    });
   }
 
   /** Run `agy -p` once and return its stdout. */

@@ -30,26 +30,25 @@ import type { LLMClient, Provider } from "./types.ts";
 
 export type { Provider, LLMClient, LLMMessage, ToolCall, CompleteParams, AgentStepParams, AgentStepResult } from "./types.ts";
 
+/** Accepted provider spellings → canonical Provider. Aliases exist so
+ *  operators can type the short form (--provider claude, codex, agy). */
+const PROVIDER_ALIASES: Record<string, Provider> = {
+  openai: "openai",
+  "claude-code": "claude-code",
+  claudecode: "claude-code",
+  claude: "claude-code",
+  "codex-cli": "codex-cli",
+  codexcli: "codex-cli",
+  codex: "codex-cli",
+  pi: "pi",
+  antigravity: "antigravity",
+  antigrav: "antigravity",
+  agy: "antigravity",
+};
+
 function normalizeProvider(value: string): Provider {
-  const p = value.trim().toLowerCase();
-  if (
-    p === "openai" ||
-    p === "claude-code" ||
-    p === "claudecode" ||
-    p === "claude" ||
-    p === "codex-cli" ||
-    p === "codexcli" ||
-    p === "codex" ||
-    p === "pi" ||
-    p === "antigravity" ||
-    p === "antigrav" ||
-    p === "agy"
-  ) {
-    if (p === "claudecode" || p === "claude") return "claude-code";
-    if (p === "codexcli" || p === "codex") return "codex-cli";
-    if (p === "antigrav" || p === "agy") return "antigravity";
-    return p as Provider;
-  }
+  const key = value.trim().toLowerCase();
+  if (Object.hasOwn(PROVIDER_ALIASES, key)) return PROVIDER_ALIASES[key];
   throw new Error(
     `Unknown LLM provider "${value}". Use "openai", "claude-code", "codex-cli", "pi", or "antigravity".`,
   );
@@ -103,6 +102,15 @@ export function modelEnvKey(provider: Provider): string {
 
 let cachedClient: LLMClient | null = null;
 let cachedProvider: Provider | null = null;
+
+/** CLI backend constructors by provider — they differ only in argv/stdin
+ *  assembly (their shared spawn/timeout/ReAct plumbing is CliClientBase). */
+const CLI_CLIENTS: Record<Exclude<Provider, "openai">, new () => LLMClient> = {
+  "claude-code": ClaudeCodeClient,
+  "codex-cli": CodexCliClient,
+  pi: PiClient,
+  antigravity: AntigravityClient,
+};
 
 /**
  * True when web research should go through the Firecrawl MCP server (claude-code
@@ -160,14 +168,8 @@ export function getLLMClient(overrides: { provider?: string } = {}): LLMClient {
     // where each attempt charges an LLM slot and the wait is abortable.
     const sdk = new OpenAI({ apiKey, baseURL, maxRetries: 0 });
     cachedClient = new OpenAILLMClient(sdk, process.env.OPENAI_MODEL?.trim() || "(role-based)");
-  } else if (provider === "claude-code") {
-    cachedClient = new ClaudeCodeClient("(claude-code default)");
-  } else if (provider === "codex-cli") {
-    cachedClient = new CodexCliClient("(codex-cli default)");
-  } else if (provider === "pi") {
-    cachedClient = new PiClient("(pi default)");
   } else {
-    cachedClient = new AntigravityClient("(antigravity default)");
+    cachedClient = new CLI_CLIENTS[provider]();
   }
   cachedProvider = provider;
   return cachedClient;
@@ -179,12 +181,7 @@ export function getLLMClient(overrides: { provider?: string } = {}): LLMClient {
  */
 export function assertLLMConfig(overrides: { provider?: string } = {}): void {
   const provider = resolveProvider(overrides);
-  if (
-    provider === "claude-code" ||
-    provider === "codex-cli" ||
-    provider === "pi" ||
-    provider === "antigravity"
-  ) {
+  if (provider !== "openai") {
     // No API credentials required; the CLI binary is checked at spawn time.
     return;
   }

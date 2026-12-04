@@ -42,6 +42,27 @@ function authHeaders(): Record<string, string> {
 const SEARCH_TIMEOUT_MS = 30_000;
 const SCRAPE_TIMEOUT_MS = 60_000;
 
+/** POST one JSON payload to a Firecrawl endpoint and return the parsed
+ *  response body. Non-2xx is an error carrying the status + a body excerpt —
+ *  the caller names the operation ("search"/"scrape") for the message. */
+async function firecrawlPost(
+	operation: string,
+	path: string,
+	body: unknown,
+	timeoutMs: number,
+): Promise<any> {
+	const response = await fetchWithTimeout(endpoint(path), {
+		method: "POST",
+		headers: authHeaders(),
+		body: JSON.stringify(body),
+	}, timeoutMs);
+	if (!response.ok) {
+		const text = await response.text();
+		throw new Error(`Firecrawl ${operation} failed (${response.status}): ${text.slice(0, 300)}`);
+	}
+	return response.json() as Promise<any>;
+}
+
 /**
  * fetch with a hard timeout + one retry. A hung Firecrawl instance (or a slow
  * page render) must never stall a whole sweep — before this guard, an
@@ -99,29 +120,19 @@ export async function searchWeb(
 	opts: { limit?: number; scrape?: boolean } = {},
 ): Promise<FirecrawlSearchResult[]> {
 	const limit = Math.min(Math.max(opts.limit ?? 5, 1), 10);
-	const response = await fetchWithTimeout(endpoint("/search"), {
-		method: "POST",
-		headers: authHeaders(),
-		body: JSON.stringify({
-			query,
-			limit,
-			...(opts.scrape === false
-				? {}
-				: {
-						scrapeOptions: {
-							formats: ["markdown"],
-							onlyMainContent: true,
-						},
-					}),
-		}),
+	const payload = await firecrawlPost("search", "/search", {
+		query,
+		limit,
+		...(opts.scrape === false
+			? {}
+			: {
+				scrapeOptions: {
+					formats: ["markdown"],
+					onlyMainContent: true,
+				},
+			}),
 	}, SEARCH_TIMEOUT_MS);
 
-	if (!response.ok) {
-		const body = await response.text();
-		throw new Error(`Firecrawl search failed (${response.status}): ${body.slice(0, 300)}`);
-	}
-
-	const payload = await response.json() as any;
 	// Response shapes vary across Firecrawl versions/deployments:
 	//   hosted v2:   { data: [ ... ] }                      (data is the array)
 	//   self-hosted: { data: { web: [ ... ] } }            (data.web is the array)
@@ -166,22 +177,12 @@ export async function scrapeUrl(
 	url: string,
 	opts: { onlyMainContent?: boolean; links?: boolean } = {},
 ): Promise<ScrapeResult> {
-	const response = await fetchWithTimeout(endpoint("/scrape"), {
-		method: "POST",
-		headers: authHeaders(),
-		body: JSON.stringify({
-			url,
-			formats: opts.links ? ["markdown", "links"] : ["markdown"],
-			onlyMainContent: opts.onlyMainContent ?? true,
-		}),
+	const payload = await firecrawlPost("scrape", "/scrape", {
+		url,
+		formats: opts.links ? ["markdown", "links"] : ["markdown"],
+		onlyMainContent: opts.onlyMainContent ?? true,
 	}, SCRAPE_TIMEOUT_MS);
 
-	if (!response.ok) {
-		const body = await response.text();
-		throw new Error(`Firecrawl scrape failed (${response.status}): ${body.slice(0, 300)}`);
-	}
-
-	const payload = await response.json() as any;
 	const data = payload.data ?? payload;
 	const links: unknown = data.links;
 	return {

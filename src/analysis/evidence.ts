@@ -63,17 +63,6 @@ export interface IdentifierCollections {
 	modelMentioned: DirectIdentifiers;
 }
 
-/** Build an empty collection bag (useful for the no-corpus standard path). */
-export function emptyIdentifierCollections(): IdentifierCollections {
-	return {
-		corpus: { emails: [], socialHandles: [] },
-		web: { emails: [], socialHandles: [] },
-		github: { emails: [], socialHandles: [] },
-		twitter: { emails: [], socialHandles: [] },
-		modelMentioned: { emails: [], socialHandles: [] },
-	};
-}
-
 /**
  * Merge any number of identifier sets into one deduped set (emails by value,
  * handles by platform + lowercased handle).

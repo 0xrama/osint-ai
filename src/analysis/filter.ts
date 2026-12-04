@@ -17,6 +17,7 @@ const BOT_NAMES = new Set([
 	"automoderator", "autobot", "bot", "modbot", "remindmebot",
 	"wiki-bot", "wikipedia-bot", "youtubebot", "imagebot",
 ]);
+const FILLERS = new Set(["yes", "no", "lol", "lmao", "ok", "true", "same", "this", "thanks", "agreed", "exactly", "indeed", "wow", "damn", "nice", "cool"]);
 
 /**
  * Heuristic pre-filter.
@@ -30,62 +31,32 @@ export function heuristicFilter(
 ): FilteredItem[] {
 	const kept: FilteredItem[] = [];
 
-	const toFilteredItem = (
-		item: RedditPost | RedditComment,
-		type: "post" | "comment",
-	): FilteredItem => ({
-		id: item.id,
-		type,
-		subreddit: item.subreddit,
-		author: item.author,
-		created_utc: item.created_utc,
-		body: type === "post" ? (item as RedditPost).selftext : (item as RedditComment).body,
-		title: type === "post" ? (item as RedditPost).title : undefined,
-		is_deleted: item.is_deleted,
-		is_removed: item.is_removed,
-		score: item.score,
-		permalink: item.permalink,
-		url: type === "post" ? (item as RedditPost).url : undefined,
-		source: item.source,
-	});
+	const keep = (item: RedditPost | RedditComment, type: "post" | "comment", body: string, title?: string, url?: string) => {
+		if (item.author && BOT_NAMES.has(item.author.toLowerCase())) return;
+		const text = body?.trim() ?? "";
+		if (!title?.trim() && (!text || text === "[deleted]" || text === "[removed]")) return;
+		if (type === "comment" && (text.length <= 3 || URL_ONLY_RE.test(text) || FILLERS.has(text.toLowerCase()))) return;
 
-	const shouldFilter = (item: FilteredItem): boolean => {
-		const text = item.body?.trim() ?? "";
-		const title = item.title?.trim() ?? "";
-
-		// Bot accounts
-		if (item.author && BOT_NAMES.has(item.author.toLowerCase())) return true;
-
-		// Empty or placeholder text
-		if (!text && !title) return true;
-		if (text === "[deleted]" && !title) return true;
-		if (text === "[removed]" && !title) return true;
-
-		// Very short comments (≤3 chars) with no title signal
-		if (item.type === "comment" && text.length <= 3 && !title) return true;
-
-		// Pure URL comments (no surrounding context)
-		if (item.type === "comment" && URL_ONLY_RE.test(text)) return true;
-
-		// Single-word filler responses
-		const singleWordFillers = ["yes", "no", "lol", "lmao", "ok", "true", "same", "this", "thanks", "agreed", "exactly", "indeed", "wow", "damn", "nice", "cool"];
-		if (item.type === "comment" && singleWordFillers.includes(text.toLowerCase())) return true;
-
-		return false;
+		// Only project kept items, preserving untrimmed text for citations.
+		kept.push({
+			id: item.id,
+			type,
+			subreddit: item.subreddit,
+			author: item.author,
+			created_utc: item.created_utc,
+			body,
+			title,
+			is_deleted: item.is_deleted,
+			is_removed: item.is_removed,
+			score: item.score,
+			permalink: item.permalink,
+			url,
+			source: item.source,
+		});
 	};
 
-	// Dropped items are discarded rather than projected: nothing consumed the
-	// rejected list, and building it cost a FilteredItem allocation per dropped
-	// item plus a reason string nobody read.
-	for (const p of posts) {
-		const item = toFilteredItem(p, "post");
-		if (!shouldFilter(item)) kept.push(item);
-	}
-
-	for (const c of comments) {
-		const item = toFilteredItem(c, "comment");
-		if (!shouldFilter(item)) kept.push(item);
-	}
+	for (const p of posts) keep(p, "post", p.selftext, p.title, p.url);
+	for (const c of comments) keep(c, "comment", c.body);
 
 	// Sort kept items chronologically (newest first)
 	kept.sort((a, b) => b.created_utc - a.created_utc);

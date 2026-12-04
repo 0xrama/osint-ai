@@ -24,15 +24,13 @@ import { CliClientBase, env, readTimeoutMs, runCli } from "./cli-runner.ts";
 
 export class PiClient extends CliClientBase {
   readonly label = "pi";
-  readonly model: string;
-  private readonly bin: string;
-  private readonly timeoutMs: number;
 
-  constructor(model: string) {
-    super();
-    this.bin = env("PI_BIN", "pi").trim() || "pi";
-    this.model = model;
-    this.timeoutMs = readTimeoutMs("PI_TIMEOUT_MS");
+  constructor(model = "(pi default)") {
+    super({
+      model,
+      bin: env("PI_BIN", "pi").trim() || "pi",
+      timeoutMs: readTimeoutMs("PI_TIMEOUT_MS"),
+    });
   }
 
   /** Run `pi -p` once and return its stdout. */

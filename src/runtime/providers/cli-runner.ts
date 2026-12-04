@@ -131,12 +131,22 @@ export function runCli(opts: CliRunOptions): Promise<string> {
 }
 
 /**
- * Shared `complete()` / `agentStep()` bodies for CLI providers. Subclasses
- * only supply `label`, `model`, and `runOnce()` (argv + stdin assembly).
+ * Shared `complete()` / `agentStep()` bodies and constructor state for CLI
+ * providers. Subclasses supply `label` and `runOnce()` (argv + stdin
+ * assembly) and forward their resolved binary/timeout env config to super().
  */
 export abstract class CliClientBase implements LLMClient {
   abstract readonly label: string;
-  abstract readonly model: string;
+  readonly model: string;
+  protected readonly bin: string;
+  protected readonly timeoutMs: number;
+
+  protected constructor(init: { model: string; bin: string; timeoutMs: number }) {
+    this.model = init.model;
+    this.bin = init.bin;
+    this.timeoutMs = init.timeoutMs;
+  }
+
   protected abstract runOnce(systemPrompt: string, stdin: string): Promise<string>;
 
   async complete(params: CompleteParams): Promise<string> {

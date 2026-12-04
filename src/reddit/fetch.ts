@@ -95,8 +95,10 @@ export interface DeepFetchResult {
 }
 
 // ── Known meme/satire/shitpost subreddits — helps detect irony ──────────
+// One set: every consumer (isMemeSubreddit) treats meme and satire subs
+// identically, so the old meme/satire split was pure duplication.
 
-const MEME_SUBREDDITS = new Set([
+const MEME_OR_SATIRE_SUBREDDITS = new Set([
 	"memes", "dankmemes", "me_irl", "meirl", "2meirl4meirl",
 	"shitposting", "shitpost", "cirkeltrek", "okbuddyretard",
 	"okbuddy", "bonehurtingjuice", "comedyheaven", "comedycemetery",
@@ -119,13 +121,6 @@ const MEME_SUBREDDITS = new Set([
 	"technicallythetruth", "technicallycorrect",
 	"fakehistoryporn", "fakereddits",
 	"subsimulatorgpt2",
-]);
-
-/** Subreddits where content is typically ironic/satirical */
-const SATIRE_SUBREDDITS = new Set([
-	"2bharat4you", "indianworkcirclejerk",
-	"gamingcirclejerk", "moviecirclejerk",
-	"animecirclejerk", "characterrant",
 	"lewronggeneration", "im14andthisisdeep",
 	"delusionalartists", "choosingbeggars",
 	"amitheangel", "amithedevil",
@@ -134,8 +129,7 @@ const SATIRE_SUBREDDITS = new Set([
 ]);
 
 function isMemeSubreddit(sub: string): boolean {
-	const lower = sub.toLowerCase();
-	return MEME_SUBREDDITS.has(lower) || SATIRE_SUBREDDITS.has(lower);
+	return MEME_OR_SATIRE_SUBREDDITS.has(sub.toLowerCase());
 }
 
 // ── HTTP helpers ───────────────────────────────────────────────────────────
@@ -257,122 +251,86 @@ function normalizeComment(raw: any, source: string): RedditComment {
 	};
 }
 
-function dedupPosts(all: RedditPost[]): RedditPost[] {
-	const map = new Map<string, RedditPost>();
-	for (const p of all) {
-		const existing = map.get(p.id);
-		if (!existing) {
-			map.set(p.id, p);
-		} else if (p.selftext.length > existing.selftext.length) {
-			map.set(p.id, p);
+/** Deduplicate by id, keeping the richest (longest-text) copy, newest first.
+ *  Posts and comments differ only in which field carries the text. */
+function dedupBy<T extends { id: string; created_utc: number }>(
+	all: T[],
+	textLength: (item: T) => number,
+): T[] {
+	const map = new Map<string, T>();
+	for (const item of all) {
+		const existing = map.get(item.id);
+		if (!existing || textLength(item) > textLength(existing)) {
+			map.set(item.id, item);
 		}
 	}
 	return [...map.values()].sort((a, b) => b.created_utc - a.created_utc);
 }
 
-function dedupComments(all: RedditComment[]): RedditComment[] {
-	const map = new Map<string, RedditComment>();
-	for (const c of all) {
-		const existing = map.get(c.id);
-		if (!existing) {
-			map.set(c.id, c);
-		} else if (c.body.length > existing.body.length) {
-			map.set(c.id, c);
-		}
-	}
-	return [...map.values()].sort((a, b) => b.created_utc - a.created_utc);
-}
+const dedupPosts = (all: RedditPost[]) => dedupBy(all, (p) => p.selftext.length);
+const dedupComments = (all: RedditComment[]) => dedupBy(all, (c) => c.body.length);
 
 // ── Time-based date generation for deep scanning ──────────────────────────
 
-/** Generate monthly time windows going back `years` years from now */
-function generateMonthlyWindows(years: number): { start: number; end: number }[] {
+/** Generate time windows going back `years` years from now, stepping by
+ *  month (granular; capped at ~120 windows ≈ 10 years) or by year (faster,
+ *  used for long ranges). */
+function generateWindows(years: number, step: "month" | "year"): { start: number; end: number }[] {
 	const now = Date.now();
-	const windows: { start: number; end: number }[] = [];
 	const endDate = new Date(now);
 
-	// Generate months going back `years` years
 	const startDate = new Date(now);
 	startDate.setFullYear(startDate.getFullYear() - years);
-
-	// Walk back to the start of the start month
-	startDate.setDate(1);
+	// Snap to the start of the month (monthly) or the year (yearly)
+	if (step === "month") startDate.setDate(1);
+	else startDate.setMonth(0, 1);
 	startDate.setHours(0, 0, 0, 0);
 
-	// Walk forward month by month
+	const windows: { start: number; end: number }[] = [];
 	const current = new Date(startDate);
 	while (current < endDate) {
-		const monthStart = new Date(current);
-
-		// Next month
-		current.setMonth(current.getMonth() + 1);
-		const monthEnd = current < endDate ? new Date(current) : new Date(endDate);
+		const windowStart = new Date(current);
+		if (step === "month") current.setMonth(current.getMonth() + 1);
+		else current.setFullYear(current.getFullYear() + 1);
+		const windowEnd = current < endDate ? new Date(current) : new Date(endDate);
 
 		windows.push({
-			start: Math.floor(monthStart.getTime() / 1000),
-			end: Math.floor(monthEnd.getTime() / 1000),
+			start: Math.floor(windowStart.getTime() / 1000),
+			end: Math.floor(windowEnd.getTime() / 1000),
 		});
 
 		// Safety: don't create more than ~120 months (10 years)
-		if (windows.length > 120) break;
+		if (step === "month" && windows.length > 120) break;
 	}
 
 	return windows;
 }
 
-/** Generate yearly time windows (more efficient, use for production) */
-function generateYearlyWindows(years: number): { start: number; end: number }[] {
-	const now = Date.now();
-	const windows: { start: number; end: number }[] = [];
+// ── Windowed archive fetching (Arctic Shift + PullPush) ──────────────────────
 
-	const startDate = new Date(now);
-	startDate.setFullYear(startDate.getFullYear() - years);
-	startDate.setMonth(0, 1);
-	startDate.setHours(0, 0, 0, 0);
-
-	const endDate = new Date(now);
-
-	const current = new Date(startDate);
-	while (current < endDate) {
-		const yearStart = new Date(current);
-		current.setFullYear(current.getFullYear() + 1);
-		const yearEnd = current < endDate ? new Date(current) : new Date(endDate);
-
-		windows.push({
-			start: Math.floor(yearStart.getTime() / 1000),
-			end: Math.floor(yearEnd.getTime() / 1000),
-		});
-	}
-
-	return windows;
-}
-
-// ── Arctic Shift fetching with time windows ───────────────────────────────
-
-async function fetchAllArcticInWindow(
-	type: "posts" | "comments",
-	username: string,
-	windowStart: number,
-	windowEnd: number,
+/**
+ * Page through one search inside a time window until the window is exhausted,
+ * the per-window page cap trips, or a fetch error interrupts it.
+ *
+ * `buildUrl(cursor)` receives the last seen `created_utc` (pages are sorted
+ * descending) and must fold it into the window's bounds — the cursor semantics
+ * differ per archive (Arctic Shift advances `after`, PullPush tightens
+ * `before`), which is exactly why URL construction is injected.
+ */
+async function fetchWindowPaginated(
+	providerWindow: string,
+	maxPages: number,
+	buildUrl: (cursor: string | undefined) => string,
 	limit = 100,
 ): Promise<any[]> {
 	const results: any[] = [];
-	let lastSeen: string | undefined;
+	let cursor: string | undefined;
 	let page = 0;
-	const maxPages = 20; // limit pages per window to avoid hammering
 
 	while (true) {
-		let url = `${ARCTIC_SHIFT}/${type}/search?author=${encodeURIComponent(username)}&limit=${limit}&sort=desc`;
-		// Use cursor as after when paginating, otherwise use the window start
-		const after = lastSeen
-			? Math.max(windowStart, parseInt(lastSeen))
-			: windowStart;
-		url += `&after=${after}`;
-		url += `&before=${windowEnd}`;
-
 		let data: any;
 		try {
-			data = await fetchWithTimeout(url, 20_000);
+			data = await fetchWithTimeout(buildUrl(cursor), 20_000);
 		} catch (err) {
 			throwIfScanAborted(err);
 			break; // timeout or error, move to next window
@@ -384,12 +342,11 @@ async function fetchAllArcticInWindow(
 		results.push(...items);
 
 		if (items.length < limit) break;
-		lastSeen = items[items.length - 1]?.created_utc?.toString();
+		cursor = items[items.length - 1]?.created_utc?.toString();
 		page++;
 		if (page >= maxPages) {
 			console.error(
-				`[fetch] Arctic Shift ${type} window ${new Date(windowStart * 1000).toISOString().slice(0, 10)} ` +
-				`hit ${maxPages} pages; data may be partial for active accounts.`,
+				`[fetch] ${providerWindow} hit ${maxPages} pages; data may be partial for active accounts.`,
 			);
 			break;
 		}
@@ -398,116 +355,103 @@ async function fetchAllArcticInWindow(
 	return results;
 }
 
-async function fetchAllArcticDeep(
+function fetchAllArcticInWindow(
+	type: "posts" | "comments",
+	username: string,
+	windowStart: number,
+	windowEnd: number,
+): Promise<any[]> {
+	return fetchWindowPaginated(
+		`Arctic Shift ${type} window ${new Date(windowStart * 1000).toISOString().slice(0, 10)}`,
+		20, // limit pages per window to avoid hammering
+		(cursor) => {
+			// Use cursor as after when paginating, otherwise use the window start
+			const after = cursor ? Math.max(windowStart, parseInt(cursor)) : windowStart;
+			return `${ARCTIC_SHIFT}/${type}/search?author=${encodeURIComponent(username)}&limit=100&sort=desc&after=${after}&before=${windowEnd}`;
+		},
+	);
+}
+
+/**
+ * Walk every time window for one archive/type: per-window progress, a
+ * safeFetch timeout wrapper around each window, and a respectful abortable
+ * gap between windows (a cancel must not park here for the rest of the gap).
+ * `tag` only distinguishes log lines ("AS"/"PP").
+ */
+async function fetchAllWindowsDeep(
+	type: string,
+	fetchInWindow: (w: { start: number; end: number }) => Promise<any[]>,
+	gapBaseMs: number,
+	tag: string,
+	windows: { start: number; end: number }[],
+	onProgress?: (current: number, total: number, window: string) => void,
+): Promise<any[]> {
+	const allResults: any[][] = [];
+
+	for (let i = 0; i < windows.length; i++) {
+		const w = windows[i];
+		const label = `${type} ${new Date(w.start * 1000).toISOString().slice(0, 7)}`;
+		onProgress?.(i + 1, windows.length, label);
+
+		const results = await safeFetch(`${tag} ${label}`, () => fetchInWindow(w), 45_000);
+		if (results.length > 0) {
+			allResults.push(results);
+		}
+
+		if (i < windows.length - 1) {
+			await sleepUnlessAborted(gapBaseMs + Math.random() * 2000);
+		}
+	}
+
+	return allResults.flat();
+}
+
+const fetchAllArcticDeep = (
 	type: "posts" | "comments",
 	username: string,
 	windows: { start: number; end: number }[],
 	onProgress?: (current: number, total: number, window: string) => void,
-): Promise<any[]> {
-	const allResults: any[][] = [];
+) =>
+	fetchAllWindowsDeep(
+		type,
+		(w) => fetchAllArcticInWindow(type, username, w.start, w.end),
+		2000,
+		"AS",
+		windows,
+		onProgress,
+	);
 
-	for (let i = 0; i < windows.length; i++) {
-		const w = windows[i];
-		const label = `${type} ${new Date(w.start * 1000).toISOString().slice(0, 7)}`;
-		onProgress?.(i + 1, windows.length, label);
-
-		const results = await safeFetch(
-			`AS ${label}`,
-			() => fetchAllArcticInWindow(type, username, w.start, w.end),
-			45_000,
-		);
-		if (results.length > 0) {
-			allResults.push(results);
-		}
-
-		// Respectful delay between windows (abortable: a cancel must not park
-		// here for the rest of the window gap).
-		if (i < windows.length - 1) {
-			await sleepUnlessAborted(2000 + Math.random() * 2000);
-		}
-	}
-
-	return allResults.flat();
-}
-
-// ── PullPush fetching with time windows ───────────────────────────────────
-
-async function fetchAllPullpushInWindow(
+function fetchAllPullpushInWindow(
 	type: "submission" | "comment",
 	username: string,
 	windowStart: number,
 	windowEnd: number,
-	limit = 100,
 ): Promise<any[]> {
-	const results: any[] = [];
-	let lastSeen: string | undefined;
-	let page = 0;
-	const maxPages = 10; // PullPush is fragile — be very gentle
-
-	while (true) {
-		let url = `${PULLPUSH}/${type}/?author=${encodeURIComponent(username)}&limit=${limit}&sort=desc`;
-		url += `&after=${windowStart}`;
-		// Use cursor as before when paginating, otherwise use the window end
-		const before = lastSeen ? Math.min(windowEnd, parseInt(lastSeen)) : windowEnd;
-		url += `&before=${before}`;
-
-		let data: any;
-		try {
-			data = await fetchWithTimeout(url, 20_000);
-		} catch (err) {
-			throwIfScanAborted(err);
-			break;
-		}
-
-		const items = data?.data ?? [];
-		if (items.length === 0) break;
-
-		results.push(...items);
-
-		if (items.length < limit) break;
-		lastSeen = items[items.length - 1]?.created_utc?.toString();
-		page++;
-		if (page >= maxPages) {
-			console.error(
-				`[fetch] PullPush ${type} window ${new Date(windowStart * 1000).toISOString().slice(0, 10)} ` +
-				`hit ${maxPages} pages; data may be partial for active accounts.`,
-			);
-			break;
-		}
-	}
-
-	return results;
+	return fetchWindowPaginated(
+		`PullPush ${type} window ${new Date(windowStart * 1000).toISOString().slice(0, 10)}`,
+		10, // PullPush is fragile — be very gentle
+		(cursor) => {
+			// Use cursor as before when paginating, otherwise use the window end
+			const before = cursor ? Math.min(windowEnd, parseInt(cursor)) : windowEnd;
+			return `${PULLPUSH}/${type}/?author=${encodeURIComponent(username)}&limit=100&sort=desc&after=${windowStart}&before=${before}`;
+		},
+	);
 }
 
-async function fetchAllPullpushDeep(
+const fetchAllPullpushDeep = (
 	type: "submission" | "comment",
 	username: string,
 	windows: { start: number; end: number }[],
 	onProgress?: (current: number, total: number, window: string) => void,
-): Promise<any[]> {
-	const allResults: any[][] = [];
-
-	for (let i = 0; i < windows.length; i++) {
-		const w = windows[i];
-		const label = `${type} ${new Date(w.start * 1000).toISOString().slice(0, 7)}`;
-		onProgress?.(i + 1, windows.length, label);
-
-		const results = await safeFetch(
-			`PP ${label}`,
-			() => fetchAllPullpushInWindow(type, username, w.start, w.end),
-			45_000,
-		);
-		if (results.length > 0) {
-			allResults.push(results);
-		}
-
-		if (i < windows.length - 1) {
-			await sleepUnlessAborted(3000 + Math.random() * 2000);
-		}
-	}
-
-	return allResults.flat();
-}
+) =>
+	fetchAllWindowsDeep(
+		type,
+		(w) => fetchAllPullpushInWindow(type, username, w.start, w.end),
+		3000,
+		"PP",
+		windows,
+		onProgress,
+	);
 
 // ── Reddit's own API (fallback for deep historical data) ──────────────────
 
@@ -687,13 +631,13 @@ export async function fetchUserDeep(
 ): Promise<DeepFetchResult> {
 	console.error(`[deep-scan] Deep scanning u/${username} — going back ${years} years...`);
 
-	const windows = generateYearlyWindows(years);
+	const windows = generateWindows(years, "year");
 	console.error(`[deep-scan] Generated ${windows.length} yearly windows: ${windows[0].start} to ${windows[windows.length-1].end}`);
 
 	// Use monthly windows for more granular data (comment-heavy users benefit)
 	// but yearly is faster for most cases
 	const useMonthly = years <= 3; // Only use monthly for short ranges
-	const timeWindows = useMonthly ? generateMonthlyWindows(years) : windows;
+	const timeWindows = useMonthly ? generateWindows(years, "month") : windows;
 
 	const totalWindows = 4; // AS posts + AS comments + PP posts + PP comments
 	let completed = 0;
@@ -824,63 +768,36 @@ export async function enrichWithThreadContext(
 	console.error(`[context] Fetching thread context for up to ${maxItems} items...`);
 
 	// Focus on:
-	// 1. Deleted posts (most revealing)
-	// 2. Recent active comments (most relevant)
-	// 3. Posts/items from potentially ironic subreddits
+	// 1. Deleted/removed posts (most revealing)
+	// 2. Comments from meme/satire subreddits (high false-positive risk)
+	// 3. Everything else, up to maxItems
+	const priorityItems: { id: string; permalink: string; subreddit: string; link_id?: string }[] = [];
+	const seenIds = new Set<string>();
+	const consider = (item: RedditPost | RedditComment, priority = false) => {
+		// Prioritized posts and comments may share a bare ID; keep both requests.
+		if (!item.permalink || (!priority && seenIds.has(item.id))) return;
+		seenIds.add(item.id);
+		priorityItems.push({
+			id: item.id,
+			permalink: item.permalink,
+			subreddit: item.subreddit,
+			link_id: "link_id" in item ? item.link_id : undefined,
+		});
+	};
 
-	const priorityItems: { type: "post" | "comment"; item: any; permalink: string; subreddit: string; link_id?: string }[] = [];
-
-	// Add deleted/removed posts first
 	for (const p of result.posts) {
-		if ((p.is_deleted || p.is_removed) && p.permalink) {
-			priorityItems.push({
-				type: "post",
-				item: p,
-				permalink: p.permalink,
-				subreddit: p.subreddit,
-			});
-		}
+		if (p.is_deleted || p.is_removed) consider(p, true);
 	}
-
-	// Add items from meme/satire subreddits (high false-positive risk)
 	for (const c of result.comments) {
-		if (isMemeSubreddit(c.subreddit) && c.permalink) {
-			priorityItems.push({
-				type: "comment",
-				item: c,
-				permalink: c.permalink,
-				subreddit: c.subreddit,
-				link_id: c.link_id,
-			});
-		}
+		if (isMemeSubreddit(c.subreddit)) consider(c, true);
 	}
-
-	// Add remaining items up to maxItems
-	const existingIds = new Set(priorityItems.map((pi) => pi.item.id));
 	for (const p of result.posts) {
 		if (priorityItems.length >= maxItems) break;
-		if (!existingIds.has(p.id) && p.permalink) {
-			priorityItems.push({
-				type: "post",
-				item: p,
-				permalink: p.permalink,
-				subreddit: p.subreddit,
-			});
-			existingIds.add(p.id);
-		}
+		consider(p);
 	}
 	for (const c of result.comments) {
 		if (priorityItems.length >= maxItems) break;
-		if (!existingIds.has(c.id) && c.permalink) {
-			priorityItems.push({
-				type: "comment",
-				item: c,
-				permalink: c.permalink,
-				subreddit: c.subreddit,
-				link_id: c.link_id,
-			});
-			existingIds.add(c.id);
-		}
+		consider(c);
 	}
 
 	// Fetch thread contexts through the shared pool. The old shape was 2-at-a-
@@ -890,7 +807,7 @@ export async function enrichWithThreadContext(
 	const contexts = new Map<string, ThreadContext | null>();
 	await mapPool(priorityItems, ioConcurrency(4), async (pi) => {
 		const ctx = await fetchThreadContext(pi.permalink, pi.subreddit, pi.link_id).catch(() => null);
-		contexts.set(pi.item.id, ctx);
+		contexts.set(pi.id, ctx);
 		await sleepUnlessAborted(300);
 		return null;
 	});
@@ -965,22 +882,34 @@ export function formatForLLM(
 		lines.push(`   ALWAYS check thread context before taking content from these subs seriously.`);
 	}
 
+	// Shared per-item renderer: the `[date] r/sub ⚠️| text` header line, any
+	// extra body lines, and the indented thread-context block.
+	const renderItem = (
+		item: { id: string; created_utc: number; subreddit: string },
+		ctxList: { id: string; thread_context: ThreadContext | null }[] | undefined,
+		text: string,
+		extraLines: string[] = [],
+	) => {
+		const date = new Date(item.created_utc * 1000).toISOString().split("T")[0];
+		const ctx = ctxList?.find((c) => c.id === item.id)?.thread_context ?? null;
+		const ironyFlag = ctx?.is_meme_subreddit ? " [⚠️ MEME SUB] " : "";
+		lines.push(`[${date}] r/${item.subreddit}${ironyFlag}| ${text}`);
+		lines.push(...extraLines);
+		if (includeThreadContext && ctx) {
+			const ctxStr = formatThreadContext(ctx);
+			if (ctxStr) lines.push(`  ${ctxStr.replace(/\n/g, "\n  ")}`);
+		}
+	};
+
 	// Deleted posts (most interesting for OSINT)
 	const deletedPosts = result.posts.filter((p) => p.is_deleted || p.is_removed);
 	if (deletedPosts.length > 0) {
 		lines.push(`\n--- DELETED/REMOVED POSTS (${deletedPosts.length}) ---`);
 		for (const p of deletedPosts.slice(0, 50)) {
-			const date = new Date(p.created_utc * 1000).toISOString().split("T")[0];
-			const ctx = ctxPosts?.find((cp) => cp.id === p.id)?.thread_context ?? null;
-			const ironyFlag = ctx?.is_meme_subreddit ? " [⚠️ MEME SUB] " : "";
-			lines.push(`[${date}] r/${p.subreddit}${ironyFlag}| ${p.title}`);
-			if (p.selftext && !["[deleted]", "[removed]"].includes(p.selftext)) {
-				lines.push(`  Body: ${p.selftext.slice(0, 500)}`);
-			}
-			if (includeThreadContext && ctx) {
-				const ctxStr = formatThreadContext(ctx);
-				if (ctxStr) lines.push(`  ${ctxStr.replace(/\n/g, "\n  ")}`);
-			}
+			const body = p.selftext && !["[deleted]", "[removed]"].includes(p.selftext)
+				? [`  Body: ${p.selftext.slice(0, 500)}`]
+				: [];
+			renderItem(p, ctxPosts, p.title, body);
 		}
 	}
 
@@ -989,14 +918,7 @@ export function formatForLLM(
 	if (deletedComments.length > 0) {
 		lines.push(`\n--- DELETED/REMOVED COMMENTS (${deletedComments.length}) ---`);
 		for (const c of deletedComments.slice(0, 80)) {
-			const date = new Date(c.created_utc * 1000).toISOString().split("T")[0];
-			const ctx = ctxComments?.find((cc) => cc.id === c.id)?.thread_context ?? null;
-			const ironyFlag = ctx?.is_meme_subreddit ? " [⚠️ MEME SUB] " : "";
-			lines.push(`[${date}] r/${c.subreddit}${ironyFlag}| ${c.body.slice(0, 300)}`);
-			if (includeThreadContext && ctx) {
-				const ctxStr = formatThreadContext(ctx);
-				if (ctxStr) lines.push(`  ${ctxStr.replace(/\n/g, "\n  ")}`);
-			}
+			renderItem(c, ctxComments, c.body.slice(0, 300));
 		}
 	}
 
@@ -1005,15 +927,7 @@ export function formatForLLM(
 	if (activePosts.length > 0) {
 		lines.push(`\n--- ACTIVE POSTS (${activePosts.length}) ---`);
 		for (const p of activePosts.slice(0, 30)) {
-			const date = new Date(p.created_utc * 1000).toISOString().split("T")[0];
-			const ctx = ctxPosts?.find((cp) => cp.id === p.id)?.thread_context ?? null;
-			const ironyFlag = ctx?.is_meme_subreddit ? " [⚠️ MEME SUB] " : "";
-			lines.push(`[${date}] r/${p.subreddit}${ironyFlag}| ${p.title}`);
-			if (p.selftext) lines.push(`  Body: ${p.selftext.slice(0, 300)}`);
-			if (includeThreadContext && ctx) {
-				const ctxStr = formatThreadContext(ctx);
-				if (ctxStr) lines.push(`  ${ctxStr.replace(/\n/g, "\n  ")}`);
-			}
+			renderItem(p, ctxPosts, p.title, p.selftext ? [`  Body: ${p.selftext.slice(0, 300)}`] : []);
 		}
 	}
 
@@ -1022,14 +936,7 @@ export function formatForLLM(
 	if (activeComments.length > 0) {
 		lines.push(`\n--- ACTIVE COMMENTS (${activeComments.length}, showing up to ${maxItems}) ---`);
 		for (const c of activeComments.slice(0, maxItems)) {
-			const date = new Date(c.created_utc * 1000).toISOString().split("T")[0];
-			const ctx = ctxComments?.find((cc) => cc.id === c.id)?.thread_context ?? null;
-			const ironyFlag = ctx?.is_meme_subreddit ? " [⚠️ MEME SUB] " : "";
-			lines.push(`[${date}] r/${c.subreddit}${ironyFlag}| ${c.body.slice(0, 300)}`);
-			if (includeThreadContext && ctx) {
-				const ctxStr = formatThreadContext(ctx);
-				if (ctxStr) lines.push(`  ${ctxStr.replace(/\n/g, "\n  ")}`);
-			}
+			renderItem(c, ctxComments, c.body.slice(0, 300));
 		}
 	}
 

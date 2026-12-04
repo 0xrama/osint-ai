@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildVerdict,
-  emptyIdentifierCollections,
   emptyVerdict,
   mergeIdentifiersForDisplay,
   type IdentifierCollections,
@@ -24,15 +23,6 @@ function mkCluster(c: Partial<VerdictInput["clusters"][number]> & { signalType: 
 }
 
 describe("IdentifierCollections separation", () => {
-  test("empty bag has five empty domains", () => {
-    const e = emptyIdentifierCollections();
-    expect(e.corpus).toEqual({ emails: [], socialHandles: [] });
-    expect(e.web).toEqual({ emails: [], socialHandles: [] });
-    expect(e.github).toEqual({ emails: [], socialHandles: [] });
-    expect(e.twitter).toEqual({ emails: [], socialHandles: [] });
-    expect(e.modelMentioned).toEqual({ emails: [], socialHandles: [] });
-  });
-
   test("mergeForDisplay dedupes corpus+web+github+twitter but EXCLUDES model-mentioned by default", () => {
     const collections: IdentifierCollections = {
       corpus: di(["a@x.com"], [{ platform: "github", handle: "jane", url: "https://github.com/jane" }]),

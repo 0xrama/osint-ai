@@ -32,10 +32,6 @@ const $$ = (selector) => [...document.querySelectorAll(selector)];
 /* ── Theme (light / dark) ──────────────────────────────────────────────── */
 /* The initial theme is set before first paint by the inline script in index.html
    (which also honours the OS preference). Here we only expose the toggle. */
-function setTheme(theme) {
-	document.documentElement.dataset.theme = theme;
-}
-
 function toggleTheme() {
 	const root = document.documentElement;
 	const next = root.dataset.theme === "dark" ? "light" : "dark";
@@ -45,7 +41,7 @@ function toggleTheme() {
 	/* Scope the cross-panel color transition to the toggle itself — without
 	   this, every repaint everywhere pays the 0.3s transition tax. */
 	root.classList.add("theme-toggling");
-	setTheme(next);
+	root.dataset.theme = next;
 	setTimeout(() => root.classList.remove("theme-toggling"), 360);
 }
 
@@ -182,7 +178,6 @@ function renderMarkdownTable(lines, index) {
 }
 
 const FINDINGS_HEADING = /^#{1,4}\s+structured\s+findings/i;
-const DIRECTID_HEADING = /^#{1,4}\s+direct\s+identifiers\s+extracted/i;
 
 function renderMarkdown(markdown) {
 	const lines = String(markdown ?? "").replace(/\t/g, "    ").split(/\r?\n/);
@@ -711,66 +706,35 @@ function renderIdentityLine(identity) {
 	`;
 }
 
+/* Each rail section renders its head plus either real content or its own
+   "nothing harvested" note; the block wrapper markup is shared. */
 function renderCluesRail(a) {
-	const handleRows = a.handles.length
-		? a.handles
-				.map(
-					(h) => `
-			<a class="handle-row" href="${sanitizeUrl(h.url)}" target="_blank" rel="noreferrer">
-				<span class="platform-mark">${escapeHtml(platformLabel(h.platform).slice(0, 2))}</span>
-				<span><strong>${escapeHtml(h.handle)}</strong><small>${escapeHtml(platformLabel(h.platform))}</small></span>
-				<span class="stamp-inline confirmed" style="transform:rotate(0)">↗</span>
-			</a>`,
-				)
-				.join("")
-		: `<div class="empty-inline">No cross-platform handles harvested.</div>`;
-
-	const emailTags = a.emailsList.length
-		? a.emailsList.map((e) => `<span class="id-tag">${escapeHtml(e)}</span>`).join("")
-		: `<div class="empty-inline">No emails harvested.</div>`;
-
-	const clueItems = a.clues.length
-		? a.clues
-				.map(
-					(c) => `<div class="clue-item"><p>${escapeHtml(c.text)}</p><span class="src">${escapeHtml(c.source)}</span></div>`,
-				)
-				.join("")
-		: `<div class="empty-inline">No clue-like lines detected.</div>`;
-
-	const linkItems = a.links.length
-		? a.links.map((u) => `<a class="evidence-link" href="${sanitizeUrl(u)}" target="_blank" rel="noreferrer">${escapeHtml(u)}</a>`).join("")
-		: `<div class="empty-inline">No evidence URLs detected.</div>`;
-
-	const timelineItems = a.timeline.length
-		? a.timeline.map((t) => `<div class="timeline-row"><strong>${escapeHtml(t.year)}</strong><p>${escapeHtml(t.text)}</p></div>`).join("")
-		: `<div class="empty-inline">No dated claims detected.</div>`;
-
+	const orEmpty = (items, note) => (items.length ? items.join("") : `<div class="empty-inline">${note}</div>`);
+	const section = (title, count, body) => `
+		<div class="clue-block">
+			<div class="clue-head"><h4>${title}</h4><span class="count">${count}</span></div>
+			${body}
+		</div>
+	`;
+	const handleRows = a.handles.map(
+		(h) => `
+		<a class="handle-row" href="${sanitizeUrl(h.url)}" target="_blank" rel="noreferrer">
+			<span class="platform-mark">${escapeHtml(platformLabel(h.platform).slice(0, 2))}</span>
+			<span><strong>${escapeHtml(h.handle)}</strong><small>${escapeHtml(platformLabel(h.platform))}</small></span>
+			<span class="stamp-inline confirmed" style="transform:rotate(0)">↗</span>
+		</a>`,
+	);
+	const clueItems = a.clues.map((c) => `<div class="clue-item"><p>${escapeHtml(c.text)}</p><span class="src">${escapeHtml(c.source)}</span></div>`);
+	const linkItems = a.links.map((u) => `<a class="evidence-link" href="${sanitizeUrl(u)}" target="_blank" rel="noreferrer">${escapeHtml(u)}</a>`);
+	const timelineItems = a.timeline.map((t) => `<div class="timeline-row"><strong>${escapeHtml(t.year)}</strong><p>${escapeHtml(t.text)}</p></div>`);
 	return `
 		<aside class="clues-rail" aria-label="Clues and evidence">
-			<div class="clue-block">
-				<div class="clue-head"><h4>Resolved identity</h4><span class="count">${a.identity.resolved ? "✓" : "?"}</span></div>
-				${renderIdentityLine(a.identity)}
-			</div>
-			<div class="clue-block">
-				<div class="clue-head"><h4>Cross-platform handles</h4><span class="count">${a.handles.length}</span></div>
-				${handleRows}
-			</div>
-			<div class="clue-block">
-				<div class="clue-head"><h4>Direct identifiers</h4><span class="count">${a.emailsList.length}</span></div>
-				${emailTags}
-			</div>
-			<div class="clue-block">
-				<div class="clue-head"><h4>Clues</h4><span class="count">${a.clues.length}</span></div>
-				${clueItems}
-			</div>
-			<div class="clue-block">
-				<div class="clue-head"><h4>Evidence</h4><span class="count">${a.links.length}</span></div>
-				${linkItems}
-			</div>
-			<div class="clue-block">
-				<div class="clue-head"><h4>Timeline</h4><span class="count">${a.timeline.length}</span></div>
-				${timelineItems}
-			</div>
+			${section("Resolved identity", a.identity.resolved ? "✓" : "?", renderIdentityLine(a.identity))}
+			${section("Cross-platform handles", a.handles.length, orEmpty(handleRows, "No cross-platform handles harvested."))}
+			${section("Direct identifiers", a.emailsList.length, orEmpty(a.emailsList.map((e) => `<span class="id-tag">${escapeHtml(e)}</span>`), "No emails harvested."))}
+			${section("Clues", a.clues.length, orEmpty(clueItems, "No clue-like lines detected."))}
+			${section("Evidence", a.links.length, orEmpty(linkItems, "No evidence URLs detected."))}
+			${section("Timeline", a.timeline.length, orEmpty(timelineItems, "No dated claims detected."))}
 		</aside>
 	`;
 }
@@ -809,21 +773,19 @@ function setView(view) {
 	if (view === "reports" && state.reports.length && !state.selectedReport) openReport(state.reports[0].file);
 }
 
+/* Only views with dynamic content need a renderer; "scan" is static markup
+   and needs none. Views render lazily on first visit (see setView). */
+const VIEW_RENDERERS = {
+	dashboard: () => {
+		renderRecentReports();
+		renderScanActivity();
+	},
+	reports: renderReportRows,
+	compare: renderCompareOptions,
+};
+
 function renderView(view) {
-	switch (view) {
-		case "dashboard":
-			renderRecentReports();
-			renderScanActivity();
-			break;
-		case "scan":
-			break;
-		case "reports":
-			renderReportRows();
-			break;
-		case "compare":
-			renderCompareOptions();
-			break;
-	}
+	VIEW_RENDERERS[view]?.();
 }
 
 function renderAll() {
@@ -845,31 +807,36 @@ function miniScore(report) {
 	return clamp(base + report.identifierCount * 4, 0, 99);
 }
 
-function renderRecentReports() {
-	const rows = state.reports.slice(0, 6).map((r) => caseCard(r)).join("");
-	$("#recentReports").innerHTML = rows || `<div class="empty-block">No dossiers filed yet — initiate a sweep to begin.</div>`;
-}
-
-function caseCard(report) {
+/** One renderer for both report lists. `detailed` picks the dashboard's
+    richer tail (findings count + risk pill); the dossier copy instead gets
+    the active state. The case- and file- class pairs are styled identically
+    in styles.css, so the shared markup just switches the prefix. */
+function reportCard(report, { detailed = false, active = false } = {}) {
 	const score = miniScore(report);
 	const band = bandForScore(score);
+	const kind = detailed ? "case" : "file";
 	return `
-		<button class="case-card" data-open-report="${escapeHtml(report.file)}">
-			<span class="sevbar sev-${riskClass(report.risk)}" style="background:${band.color}"></span>
-			<span class="case-main">
-				<span class="case-title">u/${escapeHtml(report.username)}</span>
-				<span class="case-sub">
+		<button class="${kind}-card${active ? " active" : ""}" data-open-report="${escapeHtml(report.file)}">
+			<span class="sevbar" style="background:${band.color}"></span>
+			<span class="${kind}-main">
+				<span class="${kind}-title">u/${escapeHtml(report.username)}</span>
+				<span class="${kind}-sub">
 					<span>${formatDate(report.generatedAt || report.modifiedAt)}</span>
 					<span>${report.identifierCount} IDs</span>
-					<span>${report.findingCount} findings</span>
+					${detailed ? `<span>${report.findingCount} findings</span>` : ""}
 				</span>
 			</span>
-			<span class="case-tail">
-				<span class="miniscore"><strong style="color:${band.color}">${score}</strong><small>index</small></span>
-				<span class="sev ${riskClass(report.risk)}">${escapeHtml(report.risk)}</span>
+			<span class="${kind}-tail">
+				<span class="miniscore"><strong style="color:${band.color}">${score}</strong><small>${detailed ? "index" : band.label}</small></span>
+				${detailed ? `<span class="sev ${riskClass(report.risk)}">${escapeHtml(report.risk)}</span>` : ""}
 			</span>
 		</button>
 	`;
+}
+
+function renderRecentReports() {
+	const rows = state.reports.slice(0, 6).map((r) => reportCard(r, { detailed: true })).join("");
+	$("#recentReports").innerHTML = rows || `<div class="empty-block">No dossiers filed yet — initiate a sweep to begin.</div>`;
 }
 
 function renderReportRows() {
@@ -877,28 +844,8 @@ function renderReportRows() {
 	const filtered = state.reports.filter((r) =>
 		`${r.file} ${r.username} ${r.brief} ${r.risk}`.toLowerCase().includes(query));
 	$("#reportRows").innerHTML =
-		filtered.map((r) => fileCard(r)).join("") ||
+		filtered.map((r) => reportCard(r, { active: state.selectedReport === r.file })).join("") ||
 		`<div class="empty-block">No matching dossiers.</div>`;
-}
-
-function fileCard(report) {
-	const score = miniScore(report);
-	const band = bandForScore(score);
-	return `
-		<button class="file-card ${state.selectedReport === report.file ? "active" : ""}" data-open-report="${escapeHtml(report.file)}">
-			<span class="sevbar" style="background:${band.color}"></span>
-			<span class="file-main">
-				<span class="file-title">u/${escapeHtml(report.username)}</span>
-				<span class="file-sub">
-					<span>${formatDate(report.generatedAt || report.modifiedAt)}</span>
-					<span>${report.identifierCount} IDs</span>
-				</span>
-			</span>
-			<span class="file-tail">
-				<span class="miniscore"><strong style="color:${band.color}">${score}</strong><small>${band.label}</small></span>
-			</span>
-		</button>
-	`;
 }
 
 const ACTIVE_STATUSES = new Set(["running", "queued"]);
@@ -1276,6 +1223,11 @@ document.addEventListener("click", (event) => {
 	if (cancelButton) cancelJob(cancelButton.dataset.cancelJob);
 	const retryButton = event.target.closest("[data-retry-job]");
 	if (retryButton) retryJob(retryButton.dataset.retryJob);
+	if (event.target?.id === "chatClear") {
+		state.chatHistory = [];
+		const log = $("#chatLog");
+		if (log) log.innerHTML = "";
+	}
 });
 
 $("#scanForm").addEventListener("submit", submitScan);
@@ -1297,13 +1249,6 @@ document.addEventListener("submit", (event) => {
 	if (event.target && event.target.id === "chatForm") {
 		event.preventDefault();
 		sendChat();
-	}
-});
-document.addEventListener("click", (event) => {
-	if (event.target && event.target.id === "chatClear") {
-		state.chatHistory = [];
-		const log = $("#chatLog");
-		if (log) log.innerHTML = "";
 	}
 });
 setInterval(tickClock, 1000);
