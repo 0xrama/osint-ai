@@ -6,6 +6,5 @@ describe("AntigravityClient", () => {
     const client = new AntigravityClient("(antigravity default)");
     expect(client.label).toBe("antigravity");
     expect(client.model).toBe("(antigravity default)");
-    expect(client.supportsNativeTools).toBe(false);
   });
 });

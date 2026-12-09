@@ -1,4 +1,5 @@
 import { runtimeConfig } from "./config.ts";
+import { activeRunControl, combineSignals, throwIfScanAborted } from "./run-control.ts";
 
 export interface FirecrawlSearchResult {
 	query: string;
@@ -41,10 +42,37 @@ function authHeaders(): Record<string, string> {
 const SEARCH_TIMEOUT_MS = 30_000;
 const SCRAPE_TIMEOUT_MS = 60_000;
 
+/** POST one JSON payload to a Firecrawl endpoint and return the parsed
+ *  response body. Non-2xx is an error carrying the status + a body excerpt —
+ *  the caller names the operation ("search"/"scrape") for the message. */
+async function firecrawlPost(
+	operation: string,
+	path: string,
+	body: unknown,
+	timeoutMs: number,
+): Promise<any> {
+	const response = await fetchWithTimeout(endpoint(path), {
+		method: "POST",
+		headers: authHeaders(),
+		body: JSON.stringify(body),
+	}, timeoutMs);
+	if (!response.ok) {
+		const text = await response.text();
+		throw new Error(`Firecrawl ${operation} failed (${response.status}): ${text.slice(0, 300)}`);
+	}
+	return response.json() as Promise<any>;
+}
+
 /**
  * fetch with a hard timeout + one retry. A hung Firecrawl instance (or a slow
  * page render) must never stall a whole sweep — before this guard, an
  * unreachable instance froze the pipeline indefinitely.
+ *
+ * Also the scan-budget seam: every ATTEMPT (retry included) acquires one
+ * outbound-request slot from the active scan's RunControl, and the request's
+ * signal is combined with the scan's so a cancel/deadline aborts in-flight
+ * requests immediately. Outside a scan there is no control and this is a
+ * no-op.
  */
 async function fetchWithTimeout(
 	url: string,
@@ -52,43 +80,59 @@ async function fetchWithTimeout(
 	timeoutMs: number,
 	retries = 1,
 ): Promise<Response> {
+	const runControl = activeRunControl();
 	let lastErr: unknown;
 	for (let attempt = 0; attempt <= retries; attempt++) {
+		runControl?.acquireOutbound(`firecrawl ${url}`);
 		const controller = new AbortController();
 		const timer = setTimeout(() => controller.abort(), timeoutMs);
+		const combined = combineSignals(controller.signal, runControl?.signal);
 		try {
-			return await fetch(url, { ...init, signal: controller.signal });
+			return await fetch(url, { ...init, signal: combined.signal });
 		} catch (err) {
+			// A scan-level abort must surface as ScanAbortedError, not a bare
+			// AbortError the per-item resilience catches would swallow.
+			throwIfScanAborted(err);
 			lastErr = err;
 			if (attempt < retries) await new Promise((r) => setTimeout(r, 1500));
 		} finally {
+			combined.dispose();
 			clearTimeout(timer);
 		}
 	}
 	throw lastErr;
 }
 
-export async function searchWeb(query: string, opts: { limit?: number } = {}): Promise<FirecrawlSearchResult[]> {
+/**
+ * Firecrawl search.
+ *
+ * `scrape: false` asks for search results ONLY. That matters because Firecrawl's
+ * /search with `scrapeOptions` renders and scrapes every result page inside the
+ * same request — five full page renders per query, which is the dominant cost
+ * of a search. The deterministic sweep reads only title/description/url and
+ * scrapes its own survivors with its own options (`onlyMainContent:false` so
+ * bios and sidebars survive), so it must not pay for previews it discards. The
+ * LLM's `web_search` tool does read the inline markdown, so previews stay on by
+ * default.
+ */
+export async function searchWeb(
+	query: string,
+	opts: { limit?: number; scrape?: boolean } = {},
+): Promise<FirecrawlSearchResult[]> {
 	const limit = Math.min(Math.max(opts.limit ?? 5, 1), 10);
-	const response = await fetchWithTimeout(endpoint("/search"), {
-		method: "POST",
-		headers: authHeaders(),
-		body: JSON.stringify({
-			query,
-			limit,
-			scrapeOptions: {
-				formats: ["markdown"],
-				onlyMainContent: true,
-			},
-		}),
+	const payload = await firecrawlPost("search", "/search", {
+		query,
+		limit,
+		...(opts.scrape === false
+			? {}
+			: {
+				scrapeOptions: {
+					formats: ["markdown"],
+					onlyMainContent: true,
+				},
+			}),
 	}, SEARCH_TIMEOUT_MS);
 
-	if (!response.ok) {
-		const body = await response.text();
-		throw new Error(`Firecrawl search failed (${response.status}): ${body.slice(0, 300)}`);
-	}
-
-	const payload = await response.json() as any;
 	// Response shapes vary across Firecrawl versions/deployments:
 	//   hosted v2:   { data: [ ... ] }                      (data is the array)
 	//   self-hosted: { data: { web: [ ... ] } }            (data.web is the array)
@@ -133,22 +177,12 @@ export async function scrapeUrl(
 	url: string,
 	opts: { onlyMainContent?: boolean; links?: boolean } = {},
 ): Promise<ScrapeResult> {
-	const response = await fetchWithTimeout(endpoint("/scrape"), {
-		method: "POST",
-		headers: authHeaders(),
-		body: JSON.stringify({
-			url,
-			formats: opts.links ? ["markdown", "links"] : ["markdown"],
-			onlyMainContent: opts.onlyMainContent ?? true,
-		}),
+	const payload = await firecrawlPost("scrape", "/scrape", {
+		url,
+		formats: opts.links ? ["markdown", "links"] : ["markdown"],
+		onlyMainContent: opts.onlyMainContent ?? true,
 	}, SCRAPE_TIMEOUT_MS);
 
-	if (!response.ok) {
-		const body = await response.text();
-		throw new Error(`Firecrawl scrape failed (${response.status}): ${body.slice(0, 300)}`);
-	}
-
-	const payload = await response.json() as any;
 	const data = payload.data ?? payload;
 	const links: unknown = data.links;
 	return {

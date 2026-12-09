@@ -38,12 +38,9 @@
 	--pale-yellow: #fbf3db;
 	--pale-yellow-ink: #956400;
 
-	/* Risk semantics (desaturated) */
-	--risk-critical: #9f2f2d;
+	/* Risk semantics (desaturated) — only the high pair differs from the
+	   pastel set above; the other severities reuse the pastels. */
 	--risk-high: #b4541f;
-	--risk-medium: #956400;
-	--risk-low: #346538;
-	--risk-unknown: #1f6c9f;
 
 	/* Inverted / primary treatment — dark CTA on a light canvas. Flips to a
 	   warm-bone surface with ink text in dark mode so the inversion holds. */
@@ -63,7 +60,6 @@
 	   large markdown bodies. Paper-grain blend mode removed (see .grain). */
 	--sticky-bg: var(--canvas);
 	--reader-sticky-bg: var(--surface);
-	--grain-blend: normal;
 
 	--mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 	--display: "Instrument Serif", "Newsreader", Georgia, serif;
@@ -113,11 +109,7 @@
 	--pale-yellow: #2b240f;
 	--pale-yellow-ink: #d6ab53;
 
-	--risk-critical: #d76d6b;
 	--risk-high: #d2853f;
-	--risk-medium: #c79a35;
-	--risk-low: #6aa86d;
-	--risk-unknown: #6aa6d8;
 
 	--primary-bg: #ece7dc;
 	--primary-fg: #1b1a17;
@@ -130,10 +122,8 @@
 	--log-tool: #b391d6;
 	--log-token: #d68fb8;
 
-	--sticky-bg: var(--canvas);
-	--reader-sticky-bg: var(--surface);
-	--grain-blend: normal;
-
+	/* --sticky-bg / --reader-sticky-bg resolve through --canvas / --surface,
+	   which are redefined above — no need to repeat them here. */
 	--shadow-hover: 0 2px 10px rgba(0, 0, 0, 0.45);
 
 	color-scheme: dark;
@@ -502,7 +492,10 @@ nav {
 	transform: rotate(-90deg);
 }
 
-.topbar-tools {
+/* Shared small flex row (topbar tools / hero actions / chat input row). */
+.topbar-tools,
+.hero-actions,
+.chat-form {
 	display: flex;
 	align-items: center;
 	gap: 8px;
@@ -771,6 +764,19 @@ nav {
 	color: var(--text-dim);
 }
 
+/* Shared small-caps mono sub-heading (exposure vectors / reader / chat
+   heads) — one definition instead of three identical copies. */
+.vectors-head h3,
+.reader-head h3,
+.chat-head h3 {
+	margin: 0;
+	font-family: var(--mono);
+	font-size: 11px;
+	letter-spacing: 0.12em;
+	text-transform: uppercase;
+	color: var(--text-dim);
+}
+
 .chip {
 	font-family: var(--mono);
 	font-size: 9.5px;
@@ -927,11 +933,16 @@ nav {
 	background: currentColor;
 }
 
-.sev.critical { color: var(--pale-red-ink); background: var(--pale-red); }
-.sev.high { color: var(--risk-high); background: var(--risk-high-bg); }
-.sev.medium { color: var(--pale-yellow-ink); background: var(--pale-yellow); }
-.sev.low { color: var(--pale-green-ink); background: var(--pale-green); }
-.sev.unknown { color: var(--pale-blue-ink); background: var(--pale-blue); }
+/* Semantic tints, shared by severity pills (.sev), job status stamps
+   (.stamp) and inline confidence badges (.stamp-inline): one rule per tint
+   instead of three parallel palettes that had to be kept in sync. */
+.sev.critical, .stamp.failed, .stamp.timed_out, .stamp.interrupted, .stamp-inline.rejected { color: var(--pale-red-ink); background: var(--pale-red); }
+.sev.high, .stamp-inline.high { color: var(--risk-high); background: var(--risk-high-bg); }
+.sev.medium, .stamp.running, .stamp.queued, .stamp-inline.likely, .stamp-inline.medium { color: var(--pale-yellow-ink); background: var(--pale-yellow); }
+.sev.low, .stamp.completed, .stamp-inline.confirmed, .stamp-inline.low { color: var(--pale-green-ink); background: var(--pale-green); }
+.sev.unknown, .stamp-inline.possible { color: var(--pale-blue-ink); background: var(--pale-blue); }
+.stamp.cancelled { color: var(--text-dim); background: var(--surface-3); }
+.stamp.idle { color: var(--text-faint); background: var(--surface-3); }
 
 /* ── Feed (scan activity) ──────────────────────────────────────────────── */
 .feed-item {
@@ -953,6 +964,23 @@ nav {
 	font-weight: 400;
 }
 
+.feed-tail,
+.panel-head-actions {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+
+.mini-actions {
+	display: flex;
+	gap: 4px;
+}
+
+.mini-actions .text-button {
+	font-size: 10px;
+	padding: 4px 8px;
+}
+
 .feed-item small {
 	display: block;
 	margin-top: 3px;
@@ -962,6 +990,7 @@ nav {
 	letter-spacing: 0.02em;
 }
 
+/* Stamp base only — the tint variants live with the .sev palette above. */
 .stamp {
 	font-family: var(--mono);
 	font-size: 9px;
@@ -971,26 +1000,6 @@ nav {
 	padding: 4px 10px;
 	border-radius: 9999px;
 	color: var(--text-dim);
-	background: var(--surface-3);
-}
-
-.stamp.running,
-.stamp.queued {
-	color: var(--pale-yellow-ink);
-	background: var(--pale-yellow);
-}
-.stamp.completed {
-	color: var(--pale-green-ink);
-	background: var(--pale-green);
-}
-.stamp.failed,
-.stamp.danger {
-	color: var(--pale-red-ink);
-	background: var(--pale-red);
-}
-.stamp.idle,
-.stamp.neutral {
-	color: var(--text-faint);
 	background: var(--surface-3);
 }
 /* ── Scan form ─────────────────────────────────────────────────────────── */
@@ -1011,12 +1020,7 @@ nav {
 	gap: 8px;
 }
 
-.field.narrow {
-	grid-template-rows: auto auto;
-}
-
-.field > span,
-.scan-form .field > span {
+.field > span {
 	font-family: var(--mono);
 	font-size: 10px;
 	letter-spacing: 0.1em;
@@ -1066,6 +1070,19 @@ select {
 	display: flex;
 	gap: 10px;
 	flex-wrap: wrap;
+}
+
+.limit-row {
+	grid-column: 1 / -1;
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 10px;
+}
+
+@media (max-width: 720px) {
+	.limit-row {
+		grid-template-columns: 1fr;
+	}
 }
 
 .toggle {
@@ -1270,12 +1287,6 @@ select {
 	font-weight: 500;
 }
 
-.hero-actions {
-	display: flex;
-	gap: 8px;
-	align-items: center;
-}
-
 .dl-link {
 	display: inline-flex;
 	align-items: center;
@@ -1387,15 +1398,6 @@ select {
 	margin-bottom: 16px;
 }
 
-.vectors-head h3 {
-	margin: 0;
-	font-family: var(--mono);
-	font-size: 11px;
-	letter-spacing: 0.12em;
-	text-transform: uppercase;
-	color: var(--text-dim);
-}
-
 .vectors-head small {
 	font-size: 11px;
 	color: var(--text-faint);
@@ -1458,10 +1460,6 @@ select {
 	min-width: 120px;
 	padding-right: 20px;
 	border-right: 1px solid var(--line);
-	padding-left: 0;
-}
-
-.stat-strip .stat:first-child {
 	padding-left: 0;
 }
 
@@ -1544,15 +1542,6 @@ select {
 	top: 0;
 	background: var(--reader-sticky-bg);
 	z-index: 3;
-}
-
-.reader-head h3 {
-	margin: 0;
-	font-family: var(--mono);
-	font-size: 11px;
-	letter-spacing: 0.12em;
-	text-transform: uppercase;
-	color: var(--text-dim);
 }
 
 .reader-tabs {
@@ -1991,11 +1980,6 @@ select {
 	color: var(--text);
 }
 
-.report-callout.warning {
-	border-left-color: var(--pale-red-ink);
-	background: var(--pale-red);
-}
-
 .report-callout.identity {
 	border-left-color: var(--signal);
 	background: var(--signal-soft);
@@ -2126,7 +2110,8 @@ select {
 	border-color: var(--signal);
 }
 
-/* Inline confidence badges (pulled from text) */
+/* Inline confidence badges (pulled from text) — tints shared with the .sev
+   palette above. */
 .stamp-inline {
 	display: inline-flex;
 	align-items: center;
@@ -2141,14 +2126,6 @@ select {
 	vertical-align: middle;
 	margin: 0 2px;
 }
-
-.stamp-inline.confirmed { color: var(--pale-green-ink); background: var(--pale-green); }
-.stamp-inline.likely { color: var(--pale-yellow-ink); background: var(--pale-yellow); }
-.stamp-inline.possible { color: var(--pale-blue-ink); background: var(--pale-blue); }
-.stamp-inline.rejected { color: var(--pale-red-ink); background: var(--pale-red); }
-.stamp-inline.high { color: var(--risk-high); background: var(--risk-high-bg); }
-.stamp-inline.medium { color: var(--pale-yellow-ink); background: var(--pale-yellow); }
-.stamp-inline.low { color: var(--pale-green-ink); background: var(--pale-green); }
 
 /* ── Compare ───────────────────────────────────────────────────────────── */
 .compare-controls {
@@ -2322,7 +2299,8 @@ select {
 		margin-bottom: 6px;
 	}
 
-	.dossier-index {
+	.dossier-index,
+	.reader {
 		border-right: 0;
 		border-bottom: 1px solid var(--line);
 	}
@@ -2331,17 +2309,8 @@ select {
 		max-height: 280px;
 	}
 
-	.reader {
-		border-right: 0;
-		border-bottom: 1px solid var(--line);
-	}
-
 	.compare-x {
 		display: none;
-	}
-
-	.compare-controls {
-		grid-template-columns: 1fr;
 	}
 }
 
@@ -2426,15 +2395,6 @@ select {
 	gap: 12px;
 }
 
-.chat-head h3 {
-	margin: 0;
-	font-family: var(--mono);
-	font-size: 11px;
-	letter-spacing: 0.12em;
-	text-transform: uppercase;
-	color: var(--text-dim);
-}
-
 .chat-head small {
 	color: var(--text-dim);
 	font-size: 12px;
@@ -2506,12 +2466,6 @@ select {
 	border-radius: 4px;
 	padding: 1px 5px;
 	font-size: 12.5px;
-}
-
-.chat-form {
-	display: flex;
-	gap: 8px;
-	align-items: center;
 }
 
 .chat-form input {

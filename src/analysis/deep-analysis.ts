@@ -30,6 +30,7 @@ import { resolveModel } from "../config/models.ts";
 import type { Candidate, FilteredItem } from "../types.ts";
 import { formatObjectiveContext } from "../prompts.ts";
 import { heuristicFilter } from "./filter.ts";
+import { ioConcurrency, mapPool } from "./concurrency.ts";
 import { extractDirectIdentifiers, renderDirectIdentifiersBlock, renderModelMentionedBlock } from "./extract.ts";
 import { extractStructuredFindings, renderStructuredFindings, buildCorpusManifest, validateStructuredFindings, type StructuredFindings } from "./findings.ts";
 import type { DirectIdentifiers } from "./extract.ts";
@@ -688,8 +689,24 @@ You MUST proactively use web tools to look for the subject's other online identi
 
 // ── Data categorization ────────────────────────────────────────────────────
 
-const MAX_ITEMS_PER_AGENT_CHUNK = 180;
-const MAX_PROMPT_CHARS = 90_000;
+/**
+ * Chunking budget for the domain sub-agent prompts.
+ *
+ * A split costs an extra sub-agent cold start per chunk PLUS a consolidation
+ * call, so the budget must hold a full bucket of ordinary items. `rank.ts` caps
+ * each bucket at the same 180 items for exactly this reason, and
+ * `chunk-budget.test.ts` pins the arithmetic:
+ *
+ *   180 items x ~640 chars (180 overhead + 400 body + 60 title)  ≈ 115k chars
+ *   180 items x ~840 chars (600-char bodies)                     ≈ 151k chars
+ *
+ * 180k chars (~45k tokens) holds both with headroom. Items beyond that — a
+ * bucket where nearly every item is a 1000+ char essay — still split, which is
+ * the safety net doing its job rather than a mis-calibration. The old 90k
+ * budget implied 500 chars per item and split median buckets on every audit.
+ */
+export const MAX_ITEMS_PER_AGENT_CHUNK = 180;
+export const MAX_PROMPT_CHARS = 180_000;
 const MAX_CHARS_PER_ITEM = 1_200;
 const MAX_REPORTS_PER_CONSOLIDATION = 6;
 
@@ -710,32 +727,23 @@ export function categorizeItems(items: FilteredItem[]): Map<string, FilteredItem
     (item) => item.is_deleted || item.is_removed,
   );
 
+  // Lowercase each domain's match tables ONCE instead of per item: the old
+  // shape called toLowerCase() on 101 + 141 + 58 keywords for every item.
+  const lowered = DOMAINS.map((domain) => ({
+    id: domain.id,
+    subreddits: domain.subreddits.map((s) => s.toLowerCase()),
+    keywords: domain.keywords.map((k) => k.toLowerCase()),
+  }));
+
   for (const item of items) {
     const text = ((item.body ?? "") + " " + (item.title ?? "")).toLowerCase();
     const sub = item.subreddit.toLowerCase();
 
-    for (const domain of DOMAINS) {
-      const bucket = buckets.get(domain.id)!;
-
-      // Check subreddit match
-      const subMatch = domain.subreddits.some(
-        (s) => sub === s.toLowerCase() || sub.includes(s.toLowerCase()),
-      );
-
-      // Check keyword match
-      const kwMatch = domain.keywords.some((kw) =>
-        text.includes(kw.toLowerCase()),
-      );
-
-      if (subMatch || kwMatch) {
-        bucket.push(item);
+    for (const domain of lowered) {
+      if (domain.subreddits.some((s) => sub.includes(s)) || domain.keywords.some((kw) => text.includes(kw))) {
+        buckets.get(domain.id)!.push(item);
       }
     }
-
-    // Unmatched items are NOT copied into every bucket (the old fanout).
-    // rank.ts scores every item by relevance; the top-ranked ones survive the
-    // per-domain cap. Deleted items still reach every domain via the deleted
-    // bucket below.
   }
 
   // Ensure deleted items are visible to every domain, then de-duplicate and sort.
@@ -771,7 +779,7 @@ function itemIdentity(item: FilteredItem): string {
   return `${item.type}:${item.id}`;
 }
 
-function estimateItemChars(item: FilteredItem): number {
+export function estimateItemChars(item: FilteredItem): number {
   return (
     180 +
     Math.min(MAX_CHARS_PER_ITEM, (item.body ?? "").length) +
@@ -898,82 +906,47 @@ async function runSubAgent(
   };
 }
 
+/** Reduce chunk reports round by round, preserving the batch prompt and call order. */
 async function consolidateDomainReports(
   domain: Domain,
-  reports: SubAgentResult[],
+  reports: Pick<SubAgentResult, "output" | "itemCount" | "chunkIndex" | "chunkCount">[],
   onProgress?: (msg: string) => void,
-  round = 1,
 ): Promise<{ output: string; durationMs: number; modelIds: string[] }> {
-  if (reports.length === 1) {
-    return { output: reports[0].output, durationMs: 0, modelIds: [] };
+  const modelIds: string[] = [];
+  let durationMs = 0;
+  const systemPrompt = `You consolidate ${domain.label} analysis reports. Merge the chunk reports into one deduplicated, evidence-preserving report. Do not introduce new facts. Drop claims that lack item id/date/subreddit evidence. Preserve uncertainty labels and contradictions.`;
+  for (let round = 1; reports.length > 1; round++) {
+    const consolidated: typeof reports = [];
+    const batchCount = Math.ceil(reports.length / MAX_REPORTS_PER_CONSOLIDATION);
+    for (let i = 0; i < reports.length; i += MAX_REPORTS_PER_CONSOLIDATION) {
+      const batch = reports.slice(i, i + MAX_REPORTS_PER_CONSOLIDATION);
+      const batchNumber = consolidated.length + 1;
+      const start = Date.now();
+      onProgress?.(
+        `  ${domain.icon} ${domain.label}: Consolidating reports round ${round}, batch ${batchNumber}/${batchCount}...`,
+      );
+      const prompt = [
+        `DOMAIN: ${domain.label}`,
+        `ROUND: ${round}`,
+        `REPORTS IN THIS BATCH: ${batch.length}`,
+        `TASK: Produce one consolidated ${domain.label} report. Keep all unique findings with citations. Resolve duplicates and contradictions.`,
+        "",
+        ...batch.map((result, idx) =>
+          `--- INPUT REPORT ${idx + 1} (${result.itemCount} items, chunk ${result.chunkIndex ?? "?"}/${result.chunkCount ?? "?"}) ---\n${result.output}`,
+        ),
+      ].join("\n\n");
+      consolidated.push({
+        output: await promptOnce(systemPrompt, prompt, { role: "subagent" }),
+        itemCount: batch.reduce((sum, result) => sum + result.itemCount, 0),
+        chunkIndex: batchNumber,
+        chunkCount: batchCount,
+      });
+      modelIds.push(resolveModel("subagent"));
+      durationMs += Date.now() - start;
+    }
+    reports = consolidated;
   }
-
-  const consolidated: SubAgentResult[] = [];
-  for (let i = 0; i < reports.length; i += MAX_REPORTS_PER_CONSOLIDATION) {
-    const batch = reports.slice(i, i + MAX_REPORTS_PER_CONSOLIDATION);
-    const batchNumber = Math.floor(i / MAX_REPORTS_PER_CONSOLIDATION) + 1;
-    const batchCount = Math.ceil(
-      reports.length / MAX_REPORTS_PER_CONSOLIDATION,
-    );
-    const start = Date.now();
-    onProgress?.(
-      `  ${domain.icon} ${domain.label}: Consolidating reports round ${round}, batch ${batchNumber}/${batchCount}...`,
-    );
-
-    const consolidateSystem = `You consolidate ${domain.label} analysis reports. Merge the chunk reports into one deduplicated, evidence-preserving report. Do not introduce new facts. Drop claims that lack item id/date/subreddit evidence. Preserve uncertainty labels and contradictions.`;
-    const prompt = [
-      `DOMAIN: ${domain.label}`,
-      `ROUND: ${round}`,
-      `REPORTS IN THIS BATCH: ${batch.length}`,
-      `TASK: Produce one consolidated ${domain.label} report. Keep all unique findings with citations. Resolve duplicates and contradictions.`,
-      "",
-      ...batch.map((result, idx) =>
-        [
-          `--- INPUT REPORT ${idx + 1} (${result.itemCount} items, chunk ${result.chunkIndex ?? "?"}/${result.chunkCount ?? "?"}) ---`,
-          result.output,
-        ].join("\n"),
-      ),
-    ].join("\n\n");
-
-    const output = await promptOnce(consolidateSystem, prompt, { role: "subagent" });
-
-    consolidated.push({
-      domainId: domain.id,
-      label: domain.label,
-      icon: domain.icon,
-      output,
-      itemCount: batch.reduce((sum, result) => sum + result.itemCount, 0),
-      modelId: resolveModel("subagent"),
-      durationMs: Date.now() - start,
-      chunkIndex: batchNumber,
-      chunkCount: batchCount,
-    });
-  }
-
-  if (consolidated.length === 1) {
-    return {
-      output: consolidated[0].output,
-      durationMs: consolidated[0].durationMs,
-      modelIds: [consolidated[0].modelId],
-    };
-  }
-
-  const next = await consolidateDomainReports(
-    domain,
-    consolidated,
-    onProgress,
-    round + 1,
-  );
-  return {
-    output: next.output,
-    durationMs:
-      consolidated.reduce((sum, result) => sum + result.durationMs, 0) +
-      next.durationMs,
-    modelIds: [
-      ...consolidated.map((result) => result.modelId),
-      ...next.modelIds,
-    ],
-  };
+  return { output: reports[0].output, durationMs, modelIds };
 }
 
 async function runDomainAgent(
@@ -1000,12 +973,12 @@ async function runDomainAgent(
   onProgress?.(
     `  ${domain.icon} ${domain.label}: ${items.length} items split into ${chunks.length} chunk(s)`,
   );
-  const chunkResults: SubAgentResult[] = [];
-  for (let i = 0; i < chunks.length; i++) {
-    chunkResults.push(
-      await runSubAgent(domain, chunks[i], onProgress, i + 1, chunks.length, leadsText),
-    );
-  }
+  // Chunks within a domain are independent reads of disjoint item sets, so
+  // they run concurrently (bounded — the providers are the bottleneck, and a
+  // CLI provider cold-starting six processes at once is worse than two).
+  const chunkResults = await mapPool(chunks, ioConcurrency(2), (chunk, i) =>
+    runSubAgent(domain, chunk, onProgress, i + 1, chunks.length, leadsText),
+  );
 
   if (chunkResults.length === 1) return chunkResults[0];
 
@@ -1205,7 +1178,7 @@ export async function runDeepAnalysis(
     source: "jsonl",
   }));
 
-  const { kept } = heuristicFilter(typedPosts, typedComments);
+  const kept = heuristicFilter(typedPosts, typedComments);
   onProgress?.(
     `   Kept ${kept.length} items after heuristic filtering (removed ${totalRaw - kept.length} noise items)\n`,
   );
@@ -1218,28 +1191,20 @@ export async function runDeepAnalysis(
 
   // Deterministic relevance rank + per-domain cap (see rank.ts). Replaces the
   // old fanout: instead of copying every unmatched item into every bucket, we
-  // score each bucket by signal strength and keep only the top N. Deleted
-  // items are pinned above the cut line. This is what makes large accounts
-  // (~7k items) finish in ~1 chunk per domain instead of dozens.
+  // score each bucket by signal strength and keep only the top N. Deleted items
+  // and the bucket's oldest items (the historical slab) are pinned above the
+  // cut line. This is what makes large accounts (~7k items) finish in ~1 chunk
+  // per domain instead of dozens.
   const cap = maxItemsPerDomain();
-  const rankCtxByDomain = new Map(
-    DOMAINS.map((d) => [
-      d.id,
-      {
-        keywordWeights: buildKeywordWeights(d.keywords),
-        subreddits: d.subreddits.map((s) => s.toLowerCase()),
-        knownHandleKeys: [
-          username.toLowerCase(),
-          handleKey(username),
-          ...(options.knownHandles ?? []).map((h) => handleKey(h)),
-        ],
-      },
-    ]),
-  );
+  const knownHandleKeys = [username.toLowerCase(), handleKey(username), ...(options.knownHandles ?? []).map(handleKey)];
   const itemsPerDomain: Record<string, number> = {};
   for (const domain of DOMAINS) {
     const bucket = buckets.get(domain.id) ?? [];
-    const ctx = rankCtxByDomain.get(domain.id)!;
+    const ctx = {
+      keywordWeights: buildKeywordWeights(domain.keywords),
+      subreddits: domain.subreddits.map((s) => s.toLowerCase()),
+      knownHandleKeys,
+    };
     const { kept: capped, droppedByCap, droppedByFloor } = rankAndCapBucket(bucket, ctx, cap);
     buckets.set(domain.id, capped);
     itemsPerDomain[domain.id] = capped.length;

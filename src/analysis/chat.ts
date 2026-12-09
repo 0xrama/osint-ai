@@ -69,14 +69,14 @@ function renderStructuredBlock(structured?: StructuredFindings): string {
 function renderCorroborationBlock(corroboration?: CorroborationResult): string {
   if (!corroboration) return "";
   const lines: string[] = ["## CORROBORATION (deterministic cross-signal fusion)", ""];
-  lines.push(`overallRisk: ${corroboration.overallRisk} · score: ${corroboration.score}`);
+  lines.push(`overallRisk: ${corroboration.overallRisk}`);
   for (const cluster of corroboration.clusters) {
     lines.push(`- [${cluster.signalType}] "${cluster.value}" (${cluster.confidence}, ${cluster.independentSources} sources, ${cluster.domainCount} domains): ${cluster.evidence.join(" | ").slice(0, 220)}`);
   }
   if (corroboration.contradictions.length > 0) {
     lines.push("");
     lines.push("contradictions:");
-    for (const c of corroboration.contradictions) lines.push(`- ${JSON.stringify(c).slice(0, 200)}`);
+    for (const c of corroboration.contradictions) lines.push(`- ${c.slice(0, 200)}`);
   }
   return lines.join("\n");
 }

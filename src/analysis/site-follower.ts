@@ -14,14 +14,180 @@
  * sub-pages. Hard limits: text/* only, 10s per request, 2 MB body cap, errors
  * swallowed. JS-rendered SPAs won't work without a headless browser.
  *
+ * Every destination is untrusted: the URL comes from a scraped page, a GitHub
+ * `blog` field, an X profile's `url` field, or the model's own tool call. So
+ * each hop (including every redirect) is checked against a public-destination
+ * policy — see `isAllowedDestination`, which validates BOTH the literal host
+ * and the addresses that host resolves to. Without it, a profile pointing at
+ * `http://127.0.0.1:4173/` (or at `attacker.example` with a private A record)
+ * turns the audit into a request-forgery probe of the operator's own machine
+ * and network.
+ *
+ * The policy FAILS CLOSED: a hostname that does not resolve, resolves to
+ * nothing, or hits a resolver error is refused — `fetch` resolves the name
+ * independently, so "my lookup failed" is not evidence that the connection will
+ * fail. Resolution and the request/body share one deadline per hop, so a slow
+ * resolver cannot outlive the timeout.
+ *
+ * Residual gap, stated rather than papered over: a rebinding host can answer
+ * with a public address for the check and a private one for the connection.
+ * Closing that needs the validated address pinned into the connection (or the
+ * connected peer checked), which the fetch API does not expose.
+ *
  * Adapted from the "deanonymizer" reference project's link-follower.
  */
+
+import { throwIfScanAborted } from "../runtime/run-control.ts";
+import { ioConcurrency, mapPool } from "./concurrency.ts";
+import { beginScanHop } from "./net-pass-plumbing.ts";
 
 const MAX_BYTES = 2_000_000;
 const TIMEOUT_MS = 10_000;
 const MAX_EXTRA_PAGES = 5;
 const MAX_TOTAL_TEXT = 20_000;
+const MAX_REDIRECTS = 3;
 const UA = "osint-ai/2.0 (research; site link-follower)";
+
+// ── Destination policy ────────────────────────────────────────────────────
+// Two layers, because either one alone is a sieve:
+//   1. the LITERAL host (blocking loopback, LAN, cloud metadata
+//      169.254.169.254, obfuscated numeric forms of those, and reserved
+//      suffixes that only resolve inside a private network), and
+//   2. the ADDRESSES that host resolves to, so `attacker.example` with
+//      `A 192.168.1.10` is refused instead of trusted because its hostname is
+//      not an IP literal.
+// Layer 2 is best-effort by nature (check-then-connect), see the module header.
+
+const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".home.arpa"];
+
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  const octets = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : Number.NaN));
+  if (octets.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  return (
+    a === 0 || // "this" network
+    a === 10 || // private
+    a === 127 || // loopback
+    (a === 100 && b >= 64 && b <= 127) || // CGNAT
+    (a === 169 && b === 254) || // link-local + cloud metadata
+    (a === 172 && b >= 16 && b <= 31) || // private
+    (a === 192 && b === 168) || // private
+    (a === 192 && b === 0) || // IETF protocol assignments
+    (a === 198 && (b === 18 || b === 19)) || // benchmarking
+    a >= 224 // multicast + reserved
+  );
+}
+
+function isPrivateIpv6(host: string): boolean {
+  const h = host.toLowerCase();
+  if (!h.includes(":")) return false;
+  if (h === "::" || h === "::1") return true; // unspecified / loopback
+  // IPv4-mapped forms (::ffff:127.0.0.1 and ::ffff:7f00:1).
+  if (h.startsWith("::ffff:")) {
+    const tail = h.slice("::ffff:".length);
+    if (tail.includes(".")) return isPrivateIpv4(tail);
+    const groups = tail.split(":");
+    if (groups.length === 2 && groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) {
+      const hi = Number.parseInt(groups[0], 16);
+      const lo = Number.parseInt(groups[1], 16);
+      return isPrivateIpv4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+    return true;
+  }
+  return (
+    /^f[cd][0-9a-f]{2}:/.test(h) || // fc00::/7 unique-local
+    /^fe[89ab][0-9a-f]:/.test(h) || // fe80::/10 link-local
+    /^ff[0-9a-f]{2}:/.test(h) // multicast
+  );
+}
+
+/** Numeric hosts the URL parser leaves in forms whose value is ambiguous
+ *  (decimal `2130706433`, octal `0177.0.0.1`, hex `0x7f.0.0.1`). They are never
+ *  public identity sites; refusing them is cheaper than decoding every dialect. */
+function isObfuscatedNumericHost(host: string): boolean {
+  if (/^\d+$/.test(host)) return true;
+  return host
+    .split(".")
+    .some((part) => /^0x[0-9a-f]*$/i.test(part) || /^0[0-7]+$/.test(part));
+}
+
+/** True when `raw` is an absolute http(s) URL whose LITERAL host may be
+ *  contacted. Synchronous half of the policy; exported for tests and callers
+ *  that only have a hostname (e.g. display filters). */
+export function isLiteralDestinationAllowed(raw: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  if (host === "localhost" || BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s))) return false;
+  if (isObfuscatedNumericHost(host)) return false;
+  return !isPrivateIpv4(host) && !isPrivateIpv6(host);
+}
+
+/** Resolve a hostname to the addresses a connection could use. Injectable so
+ *  tests stay hermetic (no DNS) and so a caller can pin resolution. */
+export type HostLookup = (hostname: string) => Promise<string[]>;
+
+const defaultLookup: HostLookup = async (hostname) => {
+  const { lookup } = await import("node:dns/promises");
+  const entries = await lookup(hostname, { all: true, verbatim: true });
+  return entries.map((entry) => entry.address);
+};
+
+/** True when `address` is a public (routable, non-internal) IP literal. */
+function isPublicAddress(address: string): boolean {
+  const bare = address.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!bare) return false;
+  return !isPrivateIpv4(bare) && !isPrivateIpv6(bare);
+}
+
+function isIpLiteral(host: string): boolean {
+  if (host.includes(":")) return true; // IPv6 literal
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || isObfuscatedNumericHost(host);
+}
+
+/** Full destination policy for one hop: literal host AND resolved addresses.
+ *  Every resolved address must be public — a name that answers with one private
+ *  record is refused rather than trusted.
+ *
+ *  FAILS CLOSED: a resolver error, an empty answer or an expired `deps.signal`
+ *  all refuse the hop. `fetch` resolves the hostname independently, so a failed
+ *  preflight is not a guarantee that the connection would fail. */
+export async function isAllowedDestination(
+  raw: string,
+  deps: SiteFollowerDeps = {},
+): Promise<boolean> {
+  if (deps.signal?.aborted) return false; // hop deadline already expired
+  if (!isLiteralDestinationAllowed(raw)) return false;
+  const host = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (isIpLiteral(host)) return true; // already validated as a literal
+
+  const pending = (deps.lookup ?? defaultLookup)(host).catch(() => null);
+  const addresses = deps.signal
+    ? await Promise.race([pending, whenAborted(deps.signal).then(() => null)])
+    : await pending;
+  if (!addresses || addresses.length === 0) return false; // unresolvable → refuse
+  return addresses.every(isPublicAddress);
+}
+
+/** Dependency seam for the follower (tests inject a fake resolver / short
+ *  timeout so the abort path is exercised without a 10-second test). */
+export interface SiteFollowerDeps {
+  lookup?: HostLookup;
+  /** Per-hop deadline signal. Set by fetchRaw so DNS resolution, the request
+   *  and the body all share one clock; supplied by tests to exercise expiry. */
+  signal?: AbortSignal;
+  /** Per-hop hard limit covering resolution, request AND body. Default
+   *  TIMEOUT_MS. */
+  timeoutMs?: number;
+}
 
 const IDENTITY_PATH_RE =
   /\/(about|cv|resume|bio|contact|me|home|portfolio|profile|info)(\.html?|\/?$)/i;
@@ -108,52 +274,111 @@ function extractText(html: string): string {
   return `${stripped}\n\nLinks found on page:\n${rendered.join("\n")}`;
 }
 
-async function fetchRaw(
-  url: string,
-): Promise<{ html: string; text: string } | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": UA,
-        Accept: "text/html,text/plain;q=0.9,*/*;q=0.1",
-      },
-      signal: controller.signal,
-      redirect: "follow",
-    });
-    if (!res.ok) return null;
-    const ct = res.headers.get("content-type") ?? "";
-    if (!/text\/(html|plain)/i.test(ct)) return null;
+/** Read the body under the SAME abort timer as the request that produced it.
+ *  Clearing the timer at the headers would let a server keep a connection open
+ *  (slow-drip or stalled body) and hold this worker indefinitely — the byte cap
+ *  only bounds a body that actually arrives.
+ *
+ *  The read is raced against the abort signal rather than trusting the client
+ *  to propagate it: a stalled body must be bounded by OUR timer, not by the
+ *  transport's willingness to notice the abort. */
+async function readBody(res: Response, signal: AbortSignal): Promise<string | null> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const text = await Promise.race([res.text().catch(() => null), whenAborted(signal)]);
+    return text === undefined ? null : text;
+  }
 
-    const reader = res.body?.getReader();
-    let html: string;
-    if (!reader) {
-      html = await res.text();
-    } else {
-      let received = 0;
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          received += value.byteLength;
-          chunks.push(value);
-          if (received >= MAX_BYTES) {
-            await reader.cancel().catch(() => undefined);
-            break;
-          }
+  const aborted = whenAborted(signal);
+  try {
+    let received = 0;
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const read = await Promise.race([reader.read(), aborted]);
+      if (read === undefined) {
+        // Aborted mid-body: drop the connection so the socket is not held open.
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      if (read.done) break;
+      if (read.value) {
+        received += read.value.byteLength;
+        chunks.push(read.value);
+        if (received >= MAX_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          break;
         }
       }
-      const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)));
-      html = buf.toString("utf8");
     }
-    return { html, text: extractText(html) };
+    return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
+}
+
+/** Resolves `undefined` when `signal` aborts, otherwise never. */
+function whenAborted(signal: AbortSignal): Promise<undefined> {
+  return new Promise<undefined>((resolve) => {
+    if (signal.aborted) return resolve(undefined);
+    signal.addEventListener("abort", () => resolve(undefined), { once: true });
+  });
+}
+
+async function fetchRaw(
+  url: string,
+  deps: SiteFollowerDeps = {},
+): Promise<{ html: string; text: string } | null> {
+  let current = url;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    // The hop scope starts before the destination check so the deadline spans
+    // resolution (which can hang on a slow resolver), the request AND the body
+    // read; it is released only when the hop finishes.
+    const hopScope = beginScanHop(current, deps.timeoutMs ?? TIMEOUT_MS);
+    try {
+      // Each hop is its own destination: the host the URL names AND the
+      // addresses it resolves to. Redirects are followed BY HAND for this.
+      if (!(await isAllowedDestination(current, { ...deps, signal: hopScope.hopSignal }))) {
+        return null; // includes "resolver did not answer before the deadline"
+      }
+
+      const res = await fetch(current, {
+        headers: {
+          "User-Agent": UA,
+          Accept: "text/html,text/plain;q=0.9,*/*;q=0.1",
+        },
+        signal: hopScope.requestSignal,
+        redirect: "manual",
+      }).catch((err) => {
+        throwIfScanAborted(err);
+        return null;
+      });
+      if (!res) return null;
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        if (!location) return null;
+        try {
+          current = new URL(location, current).toString();
+        } catch {
+          return null;
+        }
+        continue; // finally ends this hop's scope
+      }
+
+      if (!res.ok) return null;
+      const ct = res.headers.get("content-type") ?? "";
+      if (!/text\/(html|plain)/i.test(ct)) return null;
+
+      const html = await readBody(res, hopScope.hopSignal);
+      return html === null ? null : { html, text: extractText(html) };
+    } catch (err) {
+      throwIfScanAborted(err);
+      return null;
+    } finally {
+      hopScope.end();
+    }
+  }
+  return null; // redirect chain longer than MAX_REDIRECTS
 }
 
 function sameOriginLinks(html: string, baseUrl: string): string[] {
@@ -187,11 +412,12 @@ function sameOriginLinks(html: string, baseUrl: string): string[] {
  */
 export async function followWebsite(
   rawUrl: string,
+  deps: SiteFollowerDeps = {},
 ): Promise<FollowedSite | null> {
   const url = normalizeUrl(rawUrl);
   if (!url) return null;
 
-  const root = await fetchRaw(url);
+  const root = await fetchRaw(url, deps);
   if (!root) return null;
 
   const links = sameOriginLinks(root.html, url);
@@ -202,16 +428,24 @@ export async function followWebsite(
     return aScore - bScore;
   });
 
+  // Sub-pages are independent, so they fetch concurrently and get assembled
+  // afterwards in priority order — the text budget is applied at assembly time,
+  // which keeps the output byte-identical to the serial version. A root page
+  // that already fills the budget skips the sub-page fetches entirely: the
+  // serial version never issued them, so issuing them here would be requests
+  // whose bodies are discarded on the first loop iteration.
+  const subs = root.text.length >= MAX_TOTAL_TEXT ? [] : links.slice(0, MAX_EXTRA_PAGES);
+  const pages = await mapPool(subs, ioConcurrency(), (sub) => fetchRaw(sub, deps).catch(() => null));
+
   const parts: string[] = [`=== ${url} ===\n${root.text}`];
   let total = root.text.length;
-
-  for (const sub of links.slice(0, MAX_EXTRA_PAGES)) {
+  for (let i = 0; i < subs.length; i++) {
     if (total >= MAX_TOTAL_TEXT) break;
-    const r = await fetchRaw(sub);
+    const r = pages[i];
     if (!r?.text) continue;
     const slice = r.text.slice(0, Math.max(0, MAX_TOTAL_TEXT - total));
     if (!slice) break;
-    parts.push(`=== ${sub} ===\n${slice}`);
+    parts.push(`=== ${subs[i]} ===\n${slice}`);
     total += slice.length;
   }
 

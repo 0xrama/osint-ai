@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { selectOwnerCommits } from "./github-pass.ts";
+import { runGitHubPass, selectOwnerCommits } from "./github-pass.ts";
 
 /** Build a GitHub commits-API-shaped object from the git-author fields + the
  *  resolved GitHub author login (what the API returns as `c.author`). */
@@ -74,5 +74,47 @@ describe("selectOwnerCommits (author-login verification)", () => {
     expect(res.authors.length).toBe(1);
     expect(res.authors[0].email).toBe(""); // contentless email blanked
     expect(res.authors[0].name).toBe("Jane Doe");
+  });
+});
+
+describe("runGitHubPass — shared request budget", () => {
+  const notFound = async (url: string, calls: string[]) => {
+    calls.push(url);
+    return { status: 404, json: null };
+  };
+
+  test("every lookup draws from ONE budget (profiles, repo lists, commit pages)", async () => {
+    const calls: string[] = [];
+    const res = await runGitHubPass(
+      ["alpha1", "bravo2", "charlie3", "delta4", "echo5", "foxtrot6"],
+      { maxSeeds: 6, maxRequests: 3, deps: { ghGet: (url) => notFound(url, calls) } },
+      () => {},
+    );
+    expect(calls.length).toBe(3);
+    expect(res.identities).toEqual([]);
+    // `queried` is what was actually requested, not the six selected seeds —
+    // the rendered "N login(s) probed" must not overstate coverage.
+    expect(res.queried).toEqual(["alpha1", "bravo2", "charlie3"]);
+    // A self-imposed stop is not a rate limit; the report must not claim one.
+    expect(res.rateLimited).toBe(false);
+  });
+
+  test("commit reads are gated by the same budget as profile reads", async () => {
+    const calls: string[] = [];
+    const ghGet = async (url: string) => {
+      calls.push(url);
+      if (/\/users\/alpha$/.test(url)) {
+        return { status: 200, json: { login: "alpha", html_url: "https://github.com/alpha" } };
+      }
+      if (/\/users\/alpha\/repos/.test(url)) {
+        return { status: 200, json: [{ full_name: "alpha/repo", fork: false }] };
+      }
+      return { status: 200, json: [] };
+    };
+    const res = await runGitHubPass(["alpha"], { maxRequests: 2, deps: { ghGet } }, () => {});
+    expect(calls.length).toBe(2); // profile + repo list; the commit page was refused
+    expect(res.queried).toEqual(["alpha"]);
+    expect(res.identities.length).toBe(1);
+    expect(res.identities[0].commitAuthors).toEqual([]);
   });
 });

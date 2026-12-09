@@ -21,6 +21,11 @@
  *   deleted/removed              — deleted content is often the most revealing.
  *   subreddit + domain affinity  — membership in a domain's target subs.
  *   recency                      — newer items reflect current identity.
+ *   historical slab              — the bucket's oldest items are pinned past
+ *                                  the floor and the cut (see
+ *                                  rankAndCapBucket) because deep-history
+ *                                  crumbs — hometown, school, first employer —
+ *                                  are old by definition.
  *
  * Items below a minimum signal floor (very short + one common-keyword hit +
  * nothing else) are dropped even when the bucket is under the cap.
@@ -43,11 +48,19 @@ export const MIN_SIGNAL_SCORE = 14;
 /**
  * Default per-domain item cap. Deliberately aligned with
  * MAX_ITEMS_PER_AGENT_CHUNK (180) in deep-analysis.ts: a value larger than the
- * chunk size would force a 180+rest split on every full bucket, resurrecting
- * the multi-chunk + consolidation-call amplification this module exists to
- * kill. Override with DEEP_MAX_ITEMS_PER_DOMAIN.
+ * chunk size would force a 180+rest split on every full bucket, which costs an
+ * extra sub-agent cold start per chunk plus a consolidation call — the LLM-cost
+ * amplification this cap exists to prevent. deep-analysis.test.ts asserts the
+ * cap and the prompt-character budget agree. Override with
+ * DEEP_MAX_ITEMS_PER_DOMAIN.
  */
 export const DEFAULT_MAX_ITEMS_PER_DOMAIN = 180;
+
+/** Hard ceiling on the historical slab: how many of a bucket's OLDEST items are
+ *  pinned past the relevance floor and the cut line (scaled down for small
+ *  caps, see rankAndCapBucket). Small on purpose — the slab is insurance that
+ *  deep history is not erased by recency, not a second per-domain budget. */
+export const HISTORICAL_PIN_BUDGET = 8;
 
 export function maxItemsPerDomain(): number {
   const raw = Number(process.env.DEEP_MAX_ITEMS_PER_DOMAIN);
@@ -85,26 +98,23 @@ export interface KeywordWeight {
 }
 
 /**
- * Weight each keyword by rarity inside its own domain list: rare, high-intent
- * phrases score high; generic words present in huge numbers score low. This is
- * a fixed per-domain table computed once (the list itself is the corpus —
- * "my real name" appears once while "work" is one of dozens of common terms).
+ * Turn a domain's hand-written keyword list into (keyword, weight) pairs.
+ *
+ * This used to compute an IDF term over the list itself, which was a no-op
+ * dressed up as corpus statistics: the lists are hand-authored and every entry
+ * occurs exactly once, so `log(total / count)` was `log(1)` for every keyword
+ * and contributed nothing but the illusion of tuning. What actually
+ * differentiates keywords is length: multi-word phrases are inherently more
+ * specific than single generic words, so "my real name" must outrank "work".
  */
 export function buildKeywordWeights(keywords: string[]): KeywordWeight[] {
-  const seen = new Map<string, number>();
+  const seen = new Set<string>();
+  const out: KeywordWeight[] = [];
   for (const raw of keywords) {
     const kw = raw.toLowerCase().trim();
-    if (!kw) continue;
-    seen.set(kw, (seen.get(kw) ?? 0) + 1);
-  }
-  const total = Math.max(1, seen.size);
-  const out: KeywordWeight[] = [];
-  for (const [kw, count] of seen) {
-    const idf = Math.max(0, Math.log(total / count)); // 0 for uniques in a big list
-    // Multi-word phrases are inherently more specific — floor them higher than
-    // single generic words so "my real name" >> "work".
-    const phraseBonus = kw.includes(" ") ? 6 : 0;
-    out.push({ kw, weight: 4 + idf + phraseBonus });
+    if (!kw || seen.has(kw)) continue;
+    seen.add(kw);
+    out.push({ kw, weight: 4 + (kw.includes(" ") ? 6 : 0) });
   }
   // Longest/most specific first so the substring scan hits specific phrases
   // before their single-word components.
@@ -190,9 +200,33 @@ export function rankAndCapBucket(
     if (item.is_deleted || item.is_removed) return true; // never floor-drop deleted
     return score >= MIN_SIGNAL_SCORE;
   });
-  const droppedByFloor = scored.length - floorKept.length;
 
   floorKept.sort((a, b) => b.score - a.score || b.item.created_utc - a.item.created_utc);
+
+  // ── Historical slab ────────────────────────────────────────────────────
+  // Recency is worth W_RECENCY_MAX (15) and the floor is MIN_SIGNAL_SCORE (14),
+  // so an item older than ~5 years starts at zero recency and needs a keyword,
+  // subreddit or identifier hit to survive at all. That is backwards for this
+  // tool: "I grew up in X" / "class of 2013" / "my first job at Y" are the
+  // crumbs that pin a person, and they are by definition OLD. Ranking by
+  // score alone therefore rewrites a 7-year history into "what they said last
+  // quarter". So the oldest items of every bucket get a bounded pin, exactly
+  // like the deleted pin below: pinned ahead of the floor and the cut, without
+  // growing the cap (and therefore without growing the prompt).
+  const historyPins = Math.max(1, Math.min(HISTORICAL_PIN_BUDGET, Math.floor(cap / 18)));
+  const historical = items
+    .filter((item) => !(item.is_deleted || item.is_removed))
+    .sort((a, b) => a.created_utc - b.created_utc || a.id.localeCompare(b.id))
+    .slice(0, historyPins);
+  // Object identity, not id: the pinned slab is a subset of `items`, and a
+  // duplicated id must not silently evict its sibling from the rest.
+  const historicalSet = new Set(historical);
+  const rescuedByFloor = scored.filter(
+    ({ item, score }) =>
+      !(item.is_deleted || item.is_removed) &&
+      score < MIN_SIGNAL_SCORE &&
+      historicalSet.has(item),
+  ).length;
 
   // Pin deleted items — but BOUND the pin. An account that mass-deleted
   // thousands of items (PowerDeleteSuite-style) must not put all of them in
@@ -201,16 +235,27 @@ export function rankAndCapBucket(
   // via their +40 identifier boost on top of +25 deleted) and pin at most
   // `cap` of them; the rest count against the cap like any other item.
   const deleted = floorKept.filter(({ item }) => item.is_deleted || item.is_removed);
-  const rest = floorKept.filter(({ item }) => !(item.is_deleted || item.is_removed));
+  const rest = floorKept.filter(
+    ({ item }) => !(item.is_deleted || item.is_removed) && !historicalSet.has(item),
+  );
   const pinnedDeleted = deleted.slice(0, cap);
   const unpinnedDeleted = deleted.slice(cap);
-  const roomForRest = Math.max(0, cap - pinnedDeleted.length);
-  const kept = [...pinnedDeleted, ...rest.slice(0, roomForRest)].map(({ item }) => item);
-  // droppedByCap covers both unpinned deleted and over-cap regular items.
-  const droppedByCap = floorKept.length - kept.length;
+  const roomAfterDeleted = Math.max(0, cap - pinnedDeleted.length);
+  const pinnedHistory = historical.slice(0, roomAfterDeleted);
+  const roomForRest = Math.max(0, roomAfterDeleted - pinnedHistory.length);
+  const kept = [...pinnedDeleted.map(({ item }) => item), ...pinnedHistory, ...rest.slice(0, roomForRest).map(({ item }) => item)];
+  // Both counts stay disjoint and sum to the dropped total, so a rescued
+  // historical item is never reported as a low-signal drop.
+  const droppedByFloor = scored.length - floorKept.length - rescuedByFloor;
+  const droppedByCap = scored.length - kept.length - droppedByFloor;
   if (unpinnedDeleted.length > 0) {
     console.warn(
       `[rank] ${unpinnedDeleted.length} deleted item(s) exceeded the per-domain pin budget (cap=${cap}) and were capped out.`,
+    );
+  }
+  if (historical.length > pinnedHistory.length) {
+    console.warn(
+      `[rank] ${historical.length - pinnedHistory.length} oldest item(s) lost the historical slab to deleted pins (cap=${cap}).`,
     );
   }
 

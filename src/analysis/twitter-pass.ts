@@ -31,17 +31,18 @@
  * so the pass degrades gracefully and never aborts a run.
  */
 
+import { activeRunControl, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
 import { spawn } from "node:child_process";
+import { dedupePassHandles, pushDefinedFields } from "./net-pass-plumbing.ts";
 import {
   extractDirectIdentifiers,
-  extractEmails,
-  extractSocialHandles,
   mentionsHandleToken,
   normalizeHandleKey,
   type DirectIdentifiers,
 } from "./extract.ts";
 import { generateDriftVariants, isDriftVariant } from "./handle-drift.ts";
 import { followWebsite } from "./site-follower.ts";
+import { looksLikeRealName } from "./text-heuristics.ts";
 
 /* Drift machinery now lives in handle-drift.ts (shared with the web sweep's
  * clustering + snowball seeding); re-exported here so existing imports of
@@ -149,8 +150,21 @@ export function assertReadOnly(args: string[]): void {
   }
 }
 
+/** X handle shape: 1-15 ASCII word characters. Anything else (a URL, a path,
+ *  a `--flag`, an email) is not a profile destination. */
+const X_HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+
+/** Strip `@`, then REFUSE non-handle shapes.
+ *
+ *  Seeds come from scraped pages and GitHub's `twitter_username`, i.e. from
+ *  whoever controls those pages. The value is used twice — as a twitter-cli
+ *  positional argument and as the profile destination
+ *  (`https://x.com/<handle>`) — so a shape check is the only thing keeping a
+ *  `--flag` or a `https://internal.example` out of the CLI's argument list.
+ *  Returns "" for anything that is not an X handle; callers skip it. */
 function cleanHandle(handle: string): string {
-  return String(handle ?? "").replace(/^@/, "").trim();
+  const h = String(handle ?? "").replace(/^@/, "").trim();
+  return X_HANDLE_RE.test(h) ? h : "";
 }
 
 /** Spawn the CLI with a hard timeout. Non-zero exit codes are RESOLVED (not
@@ -162,8 +176,21 @@ async function twitterExec(
 ): Promise<{ stdout: string; code: number }> {
   assertReadOnly(args);
   const bin = twitterBin();
+  // One twitter-cli invocation = one outbound request against the scan budget.
+  const runControl = activeRunControl();
+  runControl?.acquireOutbound(`twitter-cli ${args[0] ?? ""}`);
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+
+    let scanAborted = false;
+    const onScanAbort = () => {
+      scanAborted = true;
+      child.kill("SIGKILL");
+    };
+    if (runControl) {
+      if (runControl.signal.aborted) onScanAbort();
+      else runControl.signal.addEventListener("abort", onScanAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       child.kill();
@@ -176,8 +203,13 @@ async function twitterExec(
     child.stdout?.on("data", (b: Buffer) => { stdout += b.toString("utf8"); });
     child.stderr?.on("data", (b: Buffer) => { stderr += b.toString("utf8"); });
 
+    const detach = () => {
+      if (runControl) runControl.signal.removeEventListener("abort", onScanAbort);
+    };
+
     child.on("error", (err: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      detach();
       if (err.code === "ENOENT") {
         reject(new Error(
           `twitter-pass: '${bin}' not found in PATH. Install twitter-cli (uv tool install twitter-cli) or set TWITTER_CLI_BIN.`,
@@ -189,6 +221,11 @@ async function twitterExec(
 
     child.on("close", (code) => {
       clearTimeout(timer);
+      detach();
+      if (scanAborted) {
+        reject(new ScanAbortedError(runControl?.abortReason ?? "cancelled"));
+        return;
+      }
       resolve({ stdout, code: code ?? 1 });
     });
   });
@@ -249,7 +286,15 @@ function normalizeUserProfile(raw: any): TwitterUserProfile | null {
  * Availability probe (cached)
  * ──────────────────────────────────────────────────────────────────────── */
 
-let availabilityCache: { checkedAt: number; available: boolean; operator?: string } | null = null;
+/** Cached availability, keyed by the resolved binary: pointing TWITTER_CLI_BIN
+ *  at a different CLI (a different burner) must not reuse the previous
+ *  session's answer. */
+let availabilityCache: {
+  bin: string;
+  checkedAt: number;
+  available: boolean;
+  operator?: string;
+} | null = null;
 
 /**
  * True when the twitter-cli binary exists AND reports an authenticated
@@ -257,8 +302,10 @@ let availabilityCache: { checkedAt: number; available: boolean; operator?: strin
  * gates the whole pass on this, and the probe itself costs a network call.
  */
 export async function twitterAvailable(deps: TwitterDeps = {}): Promise<boolean> {
+  const bin = twitterBin();
   if (
     availabilityCache &&
+    availabilityCache.bin === bin &&
     Date.now() - availabilityCache.checkedAt < AVAILABILITY_TTL_MS
   ) {
     return availabilityCache.available;
@@ -271,14 +318,16 @@ export async function twitterAvailable(deps: TwitterDeps = {}): Promise<boolean>
     const available = env?.ok === true;
     const user = env?.data?.user;
     availabilityCache = {
+      bin,
       checkedAt: Date.now(),
       available,
       operator: user
         ? String(user.screenName ?? user.username ?? "").replace(/^@/, "").toLowerCase()
         : undefined,
     };
-  } catch {
-    availabilityCache = { checkedAt: Date.now(), available: false };
+  } catch (err) {
+    throwIfScanAborted(err);
+    availabilityCache = { bin, checkedAt: Date.now(), available: false };
   }
   return availabilityCache?.available ?? false;
 }
@@ -292,23 +341,45 @@ export function twitterOperatorHandle(): string | undefined {
  * Read fetchers (all swallow per-call errors — see module header)
  * ──────────────────────────────────────────────────────────────────────── */
 
+/** Run one read-only twitter-cli call and project its envelope data through
+ *  `select`. Any non-abort failure — non-zero exit (the CLI resolves those
+ *  with a structured error envelope), unparseable stdout, `ok:false`, a
+ *  thrown exec error — resolves to `fallback`; a scan abort escapes. This is
+ *  the whole per-call resilience contract of the three fetchers below. */
+async function readCliData<T>(
+  args: string[],
+  deps: TwitterDeps,
+  select: (data: any) => T,
+  fallback: T,
+): Promise<T> {
+  const doExec = deps.exec ?? twitterExec;
+  assertReadOnly(args);
+  try {
+    const { stdout, code } = await doExec(args);
+    if (code !== 0) return fallback;
+    const env = parseEnvelope(stdout);
+    if (env?.ok !== true) return fallback;
+    return select(env.data);
+  } catch (err) {
+    throwIfScanAborted(err);
+    return fallback;
+  }
+}
+
+/** The CLI returns its list payloads either as a bare array or wrapped in
+ *  `{ users: [...] }` / `{ tweets: [...] }`; unwrap whichever shape shows up. */
+function envelopeList(data: any, key: string): any[] {
+  return Array.isArray(data) ? data : Array.isArray(data?.[key]) ? data[key] : [];
+}
+
 /** Fetch one profile. Null on missing handle / rate limit / any error. */
 export async function fetchTwitterUser(
   handle: string,
   deps: TwitterDeps = {},
 ): Promise<TwitterUserProfile | null> {
-  const doExec = deps.exec ?? twitterExec;
-  const args = ["user", cleanHandle(handle), "--json"];
-  assertReadOnly(args);
-  try {
-    const { stdout, code } = await doExec(args);
-    if (code !== 0) return null;
-    const env = parseEnvelope(stdout);
-    if (env?.ok !== true) return null;
-    return normalizeUserProfile(env.data);
-  } catch {
-    return null;
-  }
+  const target = cleanHandle(handle);
+  if (!target) return null; // not an X handle → no destination to probe
+  return readCliData(["user", target, "--json"], deps, normalizeUserProfile, null);
 }
 
 /** Accounts a handle follows (the alt-account hunting ground). */
@@ -317,24 +388,18 @@ export async function fetchTwitterFollowing(
   max = 100,
   deps: TwitterDeps = {},
 ): Promise<TwitterUserProfile[]> {
-  const doExec = deps.exec ?? twitterExec;
   const capped = Math.max(1, Math.min(max, 200));
-  const args = ["following", cleanHandle(handle), "--max", String(capped), "--json"];
-  assertReadOnly(args);
-  try {
-    const { stdout, code } = await doExec(args);
-    if (code !== 0) return [];
-    const env = parseEnvelope(stdout);
-    if (env?.ok !== true) return [];
-    const list = Array.isArray(env.data)
-      ? env.data
-      : Array.isArray(env.data?.users)
-        ? env.data.users
-        : [];
-    return list.map(normalizeUserProfile).filter((u): u is TwitterUserProfile => u !== null);
-  } catch {
-    return [];
-  }
+  const target = cleanHandle(handle);
+  if (!target) return [];
+  return readCliData(
+    ["following", target, "--max", String(capped), "--json"],
+    deps,
+    (data) =>
+      envelopeList(data, "users")
+        .map(normalizeUserProfile)
+        .filter((u): u is TwitterUserProfile => u !== null),
+    [],
+  );
 }
 
 /** Recent tweet texts for a handle (identifier/context gold). */
@@ -343,27 +408,19 @@ export async function fetchTwitterUserTweets(
   max = 10,
   deps: TwitterDeps = {},
 ): Promise<string[]> {
-  const doExec = deps.exec ?? twitterExec;
   const capped = Math.max(1, Math.min(max, 200));
-  const args = ["user-posts", cleanHandle(handle), "--max", String(capped), "--json"];
-  assertReadOnly(args);
-  try {
-    const { stdout, code } = await doExec(args);
-    if (code !== 0) return [];
-    const env = parseEnvelope(stdout);
-    if (env?.ok !== true) return [];
-    const list = Array.isArray(env.data)
-      ? env.data
-      : Array.isArray(env.data?.tweets)
-        ? env.data.tweets
-        : [];
-    return list
-      .map((t: any) => String(t?.text ?? t?.full_text ?? "").trim())
-      .filter(Boolean)
-      .slice(0, capped);
-  } catch {
-    return [];
-  }
+  const target = cleanHandle(handle);
+  if (!target) return [];
+  return readCliData(
+    ["user-posts", target, "--max", String(capped), "--json"],
+    deps,
+    (data) =>
+      envelopeList(data, "tweets")
+        .map((t: any) => String(t?.text ?? t?.full_text ?? "").trim())
+        .filter(Boolean)
+        .slice(0, capped),
+    [],
+  );
 }
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -398,22 +455,9 @@ function commonPrefixLength(a: string, b: string): number {
   return i;
 }
 
-/**
- * Does a display name look like a real person's name (not a handle echo)?
- * ≥2 alphabetic tokens, at least one properly capitalized, and not just the
- * handle re-spelled. "Rohan Sharma" yes; "0x crypto whale" no; "rohan" no.
- */
-function nameLooksReal(name: string, screenName: string): boolean {
-  const tokens = name
-    .split(/\s+/)
-    .map((t) => t.replace(/[^A-Za-zÀ-ž'-]/g, ""))
-    .filter((t) => t.length >= 2);
-  if (tokens.length < 2) return false;
-  const stem = screenName.replace(/[._-]+/g, "").toLowerCase();
-  if (tokens.join("").toLowerCase() === stem) return false;
-  if (tokens.every((t) => t.toLowerCase() === screenName.toLowerCase())) return false;
-  return tokens.some((t) => /^[A-ZÀ-Ž]/.test(t));
-}
+/** Display names that read as a real person's name (shared predicate — the
+ * identity graph must agree with this pass about what a real name is). */
+const nameLooksReal = looksLikeRealName;
 
 export interface TriageOptions {
   /** All known handles for this investigation (audited username + seeds). */
@@ -574,17 +618,7 @@ export async function runTwitterPass(
   const altCandidatesMax = opts.altCandidatesMax ?? 5;
   const deps = opts.deps ?? {};
 
-  const seen = new Set<string>();
-  const cleanSeeds: string[] = [];
-  for (const raw of seeds) {
-    const h = cleanHandle(raw);
-    if (h.length < 2) continue;
-    const key = h.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    cleanSeeds.push(h);
-  }
-  const used = cleanSeeds.slice(0, maxSeeds);
+  const used = dedupePassHandles(seeds, { max: maxSeeds, min: 2, accept: (h) => X_HANDLE_RE.test(h) });
 
   const operator = (await twitterAvailable(deps)) ? twitterOperatorHandle() : undefined;
   if (operator) {
@@ -593,7 +627,10 @@ export async function runTwitterPass(
 
   const results: TwitterSeedResult[] = [];
   const emailSources = new Map<string, Set<string>>();
-  const handleSources = new Map<string, { meta: { handle: string; url: string }; sources: Set<string> }>();
+  const handleSources = new Map<
+    string,
+    { platform: string; handle: string; url: string; sources: Set<string> }
+  >();
   let rateLimited = false;
 
   const addEmail = (email: string, source: string): void => {
@@ -605,10 +642,24 @@ export async function runTwitterPass(
   };
   const addHandle = (platform: string, handle: string, url: string, source: string): void => {
     const key = `${platform}:${handle.toLowerCase()}`;
-    const entry = handleSources.get(key) ?? { meta: { handle, url }, sources: new Set<string>() };
-    if (!entry.meta.url && url) entry.meta.url = url;
+    const entry = handleSources.get(key) ?? { platform, handle, url, sources: new Set<string>() };
+    if (!entry.url && url) entry.url = url;
     if (entry.sources.size < 3) entry.sources.add(source);
     handleSources.set(key, entry);
+  };
+  /** Record every identifier found in a text blob (bio, tweets, followed
+   *  site), attributed to the page it was seen on. */
+  const collectTextIdentifiers = (text: string, source: string): void => {
+    const di = extractDirectIdentifiers([text]);
+    for (const h of di.socialHandles) addHandle(h.platform, h.handle, h.url, source);
+    for (const e of di.emails) addEmail(e, source);
+  };
+  /** Record a profile's own X handle plus everything in its bio — the same
+   *  shape for seed profiles and alt candidates, all sourced to the profile
+   *  page. */
+  const collectProfileIdentifiers = (p: TwitterUserProfile, profileUrl: string): void => {
+    addHandle("x", p.screenName, profileUrl, profileUrl);
+    collectTextIdentifiers(p.bio, profileUrl);
   };
 
   // Known-handle universe grows as the pass discovers alt candidates, so the
@@ -628,11 +679,7 @@ export async function runTwitterPass(
     const reclaimed = isReclaimedHandle(profile.createdAtISO, opts.subjectCreatedISO);
 
     // Seed profile identifiers: the handle itself + anything in the bio.
-    addHandle("x", profile.screenName, profileUrl, profileUrl);
-    for (const h of extractSocialHandles(profile.bio)) {
-      addHandle(h.platform, h.handle, h.url, profileUrl);
-    }
-    for (const e of extractEmails(profile.bio)) addEmail(e, profileUrl);
+    collectProfileIdentifiers(profile, profileUrl);
 
     // Follow-graph triage → alt candidates.
     let altCandidates: TwitterAltCandidate[] = [];
@@ -656,38 +703,23 @@ export async function runTwitterPass(
     // Deepen each alt candidate: tweets + website (identity sub-pages).
     for (const alt of altCandidates) {
       const altUrl = `https://x.com/${alt.profile.screenName}`;
-      addHandle("x", alt.profile.screenName, altUrl, altUrl);
-      for (const h of extractSocialHandles(alt.profile.bio)) {
-        addHandle(h.platform, h.handle, h.url, altUrl);
-      }
-      for (const e of extractEmails(alt.profile.bio)) addEmail(e, altUrl);
+      collectProfileIdentifiers(alt.profile, altUrl);
 
       const tweets = await fetchTwitterUserTweets(alt.profile.screenName, 10, deps);
       alt.tweetSamples = tweets.slice(0, 3);
       const tweetText = tweets.join("\n");
-      if (tweetText) {
-        for (const h of extractSocialHandles(tweetText)) {
-          addHandle(h.platform, h.handle, h.url, altUrl);
-        }
-        for (const e of extractEmails(tweetText)) addEmail(e, altUrl);
-      }
+      if (tweetText) collectTextIdentifiers(tweetText, altUrl);
 
       if (alt.profile.url) {
         const site = await followWebsite(alt.profile.url).catch(() => null);
         if (site?.text && site.text.trim().length > 80) {
           alt.siteText = site.text.slice(0, MAX_SITE_TEXT);
-          const di = extractDirectIdentifiers([alt.siteText]);
-          for (const h of di.socialHandles) {
-            addHandle(h.platform, h.handle, h.url, alt.profile.url);
-          }
-          for (const e of di.emails) addEmail(e, alt.profile.url);
+          collectTextIdentifiers(alt.siteText, alt.profile.url);
           onProgress?.(`[twitter-pass] @${alt.profile.screenName}: website ${alt.profile.url} followed (${alt.siteText.length} chars).`);
         }
       }
 
-      if (!knownHandles.includes(alt.profile.screenName)) {
-        knownHandles.push(alt.profile.screenName);
-      }
+      if (!knownHandles.includes(alt.profile.screenName)) knownHandles.push(alt.profile.screenName);
     }
 
     const leaks = [
@@ -704,10 +736,11 @@ export async function runTwitterPass(
 
   const identifiers: DirectIdentifiers = {
     emails: [...emailSources.keys()],
-    socialHandles: [...handleSources.entries()].map(([key, entry]) => {
-      const idx = key.indexOf(":");
-      return { platform: key.slice(0, idx), handle: entry.meta.handle, url: entry.meta.url };
-    }),
+    socialHandles: [...handleSources.values()].map(({ platform, handle, url }) => ({
+      platform,
+      handle,
+      url,
+    })),
   };
 
   onProgress?.(
@@ -745,27 +778,24 @@ export function renderTwitterBlock(result: TwitterPassResult): string {
   const probed = result.results.filter((r) => r.profile);
   if (probed.length === 0) return "";
   const lines: string[] = [];
-  lines.push(`## Twitter Identity Pass`);
   lines.push(
+    `## Twitter Identity Pass`,
     `*LLM-independent Twitter/X pass via twitter-cli (operator burner account, read-only): profile fields, follow-graph alt-account triage, and website chase. ${result.seeds.length} handle(s) probed, ${probed.length} found.*${result.rateLimited ? " ⚠️ rate-limited" : ""}`,
+    "",
   );
-  lines.push("");
 
   for (const r of result.results) {
     const p = r.profile;
     if (!p) continue;
     lines.push(`### [@${p.screenName}](https://x.com/${p.screenName})`);
-    const fields: Array<[string, string | undefined]> = [
+    pushDefinedFields(lines, [
       ["Display name", p.name || undefined],
       ["Location", p.location || undefined],
       ["Website", p.url || undefined],
       ["Bio", p.bio || undefined],
       ["Joined", p.createdAtISO || p.createdAt || undefined],
       ["Stats", `${p.tweets} tweets · ${p.followers} followers · ${p.following} following`],
-    ];
-    for (const [label, value] of fields) {
-      if (value) lines.push(`- **${label}:** ${value}`);
-    }
+    ]);
     if (r.reclaimed) {
       lines.push(
         `- ⚠️ **Reclaimed-handle warning:** this account was created after the subject's Reddit account — the content here may belong to a squatter, not the subject. Verify before attributing.`,
@@ -792,29 +822,26 @@ export function renderTwitterBlock(result: TwitterPassResult): string {
 /** Render the pass as GROUND-TRUTH context for the synthesis/live agent. */
 export function renderTwitterContextForPrompt(result: TwitterPassResult): string {
   const lines: string[] = [];
-  let hasContent = false;
-
-  const push = (l: string): void => { lines.push(l); hasContent = true; };
 
   for (const r of result.results) {
     const p = r.profile;
     if (!p) continue;
-    push(`- @${p.screenName} — display name "${p.name}"${p.location ? `, location "${p.location}"` : ""}${p.url ? `, website ${p.url}` : ""}${p.createdAtISO ? `, joined ${p.createdAtISO.slice(0, 10)}` : ""}; ${p.followers} followers / ${p.following} following.`);
-    if (p.bio) push(`    bio: "${p.bio.slice(0, 200)}"`);
+    lines.push(`- @${p.screenName} — display name "${p.name}"${p.location ? `, location "${p.location}"` : ""}${p.url ? `, website ${p.url}` : ""}${p.createdAtISO ? `, joined ${p.createdAtISO.slice(0, 10)}` : ""}; ${p.followers} followers / ${p.following} following.`);
+    if (p.bio) lines.push(`    bio: "${p.bio.slice(0, 200)}"`);
     if (r.reclaimed) {
-      push(`    ⚠️ RECLAIMED-HANDLE WARNING: this account's join date is AFTER the subject's Reddit account. If its content style/language mismatches the subject (e.g. crypto spam, a different language), it is a squatter — do NOT attribute its posts to the subject.`);
+      lines.push(`    ⚠️ RECLAIMED-HANDLE WARNING: this account's join date is AFTER the subject's Reddit account. If its content style/language mismatches the subject (e.g. crypto spam, a different language), it is a squatter — do NOT attribute its posts to the subject.`);
     }
     for (const alt of r.altCandidates) {
       const a = alt.profile;
-      push(`    ALT-ACCOUNT CANDIDATE (from @${p.screenName}'s following list): @${a.screenName} — display name "${a.name}" — ${alt.reasons.join("; ")}.${a.url ? ` Website: ${a.url}` : ""}`);
-      push(`    This is likely the subject's alternate/current account (same username scheme, real-name display). Search "${a.name}" and @${a.screenName} on GitHub, LinkedIn, and the open web; treat the website as the subject's own.`);
+      lines.push(`    ALT-ACCOUNT CANDIDATE (from @${p.screenName}'s following list): @${a.screenName} — display name "${a.name}" — ${alt.reasons.join("; ")}.${a.url ? ` Website: ${a.url}` : ""}`);
+      lines.push(`    This is likely the subject's alternate/current account (same username scheme, real-name display). Search "${a.name}" and @${a.screenName} on GitHub, LinkedIn, and the open web; treat the website as the subject's own.`);
       if (alt.tweetSamples?.length) {
-        push(`    recent tweets: ${alt.tweetSamples.map((t) => `"${t.slice(0, 120)}"`).join(" | ")}`);
+        lines.push(`    recent tweets: ${alt.tweetSamples.map((t) => `"${t.slice(0, 120)}"`).join(" | ")}`);
       }
     }
   }
 
-  if (!hasContent) return "";
+  if (lines.length === 0) return "";
   return [
     "=== TWITTER IDENTITY PASS (GROUND TRUTH — twitter-cli profile/follow-graph reads, no LLM) ===",
     "These profiles and alt-account candidates were read deterministically from X via the operator's authenticated twitter-cli. Treat the profile fields (names, join dates, websites) as verified facts. The alt-account candidates are RANKED LEADS, not confirmed identities — verify each before attributing.",

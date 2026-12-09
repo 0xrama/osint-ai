@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildVerdict,
-  emptyIdentifierCollections,
   emptyVerdict,
   mergeIdentifiersForDisplay,
   type IdentifierCollections,
@@ -24,15 +23,6 @@ function mkCluster(c: Partial<VerdictInput["clusters"][number]> & { signalType: 
 }
 
 describe("IdentifierCollections separation", () => {
-  test("empty bag has five empty domains", () => {
-    const e = emptyIdentifierCollections();
-    expect(e.corpus).toEqual({ emails: [], socialHandles: [] });
-    expect(e.web).toEqual({ emails: [], socialHandles: [] });
-    expect(e.github).toEqual({ emails: [], socialHandles: [] });
-    expect(e.twitter).toEqual({ emails: [], socialHandles: [] });
-    expect(e.modelMentioned).toEqual({ emails: [], socialHandles: [] });
-  });
-
   test("mergeForDisplay dedupes corpus+web+github+twitter but EXCLUDES model-mentioned by default", () => {
     const collections: IdentifierCollections = {
       corpus: di(["a@x.com"], [{ platform: "github", handle: "jane", url: "https://github.com/jane" }]),
@@ -68,13 +58,12 @@ describe("buildVerdict", () => {
     expect(emptyVerdict()).toEqual({
       exposureSeverity: "low",
       attributionConfidence: "low",
-      evidenceQuality: "low",
       contradictions: [],
     });
   });
 
   test("exposureSeverity projects overallRisk", () => {
-    const v = buildVerdict({ overallRisk: "high", clusters: [], contradictionStrings: [] });
+    const v = buildVerdict({ overallRisk: "high", clusters: [], contradictions: [] });
     expect(v.exposureSeverity).toBe("high");
   });
 
@@ -85,7 +74,7 @@ describe("buildVerdict", () => {
         mkCluster({ signalType: "real_name", independentSources: 2, domainCount: 2, corroborating: true }),
         mkCluster({ signalType: "email", independentSources: 2, domainCount: 2, corroborating: true }),
       ],
-      contradictionStrings: [],
+      contradictions: [],
     });
     expect(v.attributionConfidence).toBe("high");
   });
@@ -96,7 +85,7 @@ describe("buildVerdict", () => {
       clusters: [
         mkCluster({ signalType: "real_name", independentSources: 2, domainCount: 2, corroborating: true }),
       ],
-      contradictionStrings: ["Conflicting real names: John vs Jane"],
+      contradictions: [{ signalType: "real_name", description: "Conflicting real names: John vs Jane" }],
     });
     expect(v.attributionConfidence).toBe("medium");
   });
@@ -105,7 +94,7 @@ describe("buildVerdict", () => {
     const v = buildVerdict({
       overallRisk: "medium",
       clusters: [mkCluster({ signalType: "email", independentSources: 1, domainCount: 1, corroborating: false })],
-      contradictionStrings: [],
+      contradictions: [],
     });
     expect(v.attributionConfidence).toBe("medium");
   });
@@ -114,51 +103,19 @@ describe("buildVerdict", () => {
     const v = buildVerdict({
       overallRisk: "low",
       clusters: [mkCluster({ signalType: "location", independentSources: 1, domainCount: 1 })],
-      contradictionStrings: [],
+      contradictions: [],
     });
     expect(v.attributionConfidence).toBe("low");
-  });
-
-  test("evidence quality rises with multi-domain breadth", () => {
-    const rich = buildVerdict({
-      overallRisk: "high",
-      clusters: [
-        mkCluster({ signalType: "location", domainCount: 2, corroborating: true }),
-        mkCluster({ signalType: "employer", domainCount: 2, corroborating: true }),
-        mkCluster({ signalType: "real_name", domainCount: 2, corroborating: true }),
-      ],
-      contradictionStrings: [],
-    });
-    expect(rich.evidenceQuality).toBe("high");
-
-    const thin = buildVerdict({
-      overallRisk: "low",
-      clusters: [mkCluster({ signalType: "location", domainCount: 1 })],
-      contradictionStrings: [],
-    });
-    expect(thin.evidenceQuality).toBe("low");
-  });
-
-  test("unsupported evidence lowers evidence quality", () => {
-    const v = buildVerdict({
-      overallRisk: "high",
-      clusters: [
-        mkCluster({ signalType: "location", domainCount: 2, corroborating: true }),
-        mkCluster({ signalType: "employer", domainCount: 2, corroborating: true }),
-        mkCluster({ signalType: "real_name", domainCount: 2, corroborating: true }),
-      ],
-      contradictionStrings: [],
-      evidenceValidation: { checked: 10, supported: 3, unsupported: 7 },
-    });
-    // 70% unsupported → not high; corroborated>=2 but unsupportedRatio 0.7 > 0.3 → low
-    expect(v.evidenceQuality).toBe("low");
   });
 
   test("contradictions are typed", () => {
     const v = buildVerdict({
       overallRisk: "medium",
       clusters: [],
-      contradictionStrings: ["Conflicting locations: Hyderabad vs Bengaluru", "Conflicting real names: A vs B"],
+      contradictions: [
+        { signalType: "location", description: "Conflicting locations: Hyderabad vs Bengaluru" },
+        { signalType: "real_name", description: "Conflicting real names: A vs B" },
+      ],
     });
     expect(v.contradictions.map((c) => c.signalType).sort()).toEqual(["location", "real_name"]);
   });

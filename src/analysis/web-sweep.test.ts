@@ -156,7 +156,6 @@ describe("web-sweep drift-aware clustering (rankHandles)", () => {
 		expect(r.platforms.sort()).toEqual(["github", "x"]);
 		expect(r.variants).toContain("fixtureveil");
 		expect(r.variants).toContain("fixtureve1l");
-		expect(r.driftVariants).toBeDefined();
 	});
 
 	test("identical spelling across platforms still clusters (no drift needed)", () => {
@@ -556,5 +555,31 @@ describe("web-sweep bridge mention rule (precision + recall)", () => {
 		expect(anchor).toBeDefined();
 		expect(anchor!.anchorTarget).toBe("fixturenew");
 		expect(anchor!.confidence).toBe(1);
+	});
+});
+
+describe("web-sweep search cost", () => {
+	test("every query asks for search-only results (no discarded page renders)", async () => {
+		// Firecrawl's /search renders+scrapes every result page when
+		// scrapeOptions is set — ~5 page renders per query, whose markdown the
+		// sweep never reads. The sweep must request search-only results and
+		// scrape its own survivors with onlyMainContent:false. (Gotcha 10 in
+		// AGENTS.md: the LLM's web_search tool is the one caller that wants
+		// previews.)
+		const seen: Array<{ limit?: number; scrape?: boolean }> = [];
+		const search: WebSweepDeps["search"] = async (_query, opts) => {
+			seen.push(opts);
+			return [];
+		};
+		await runDeterministicWebSweep("fixtureveil", () => {}, {
+			maxScrapes: 2,
+			maxRounds: 1,
+			deps: { search, scrape: scrapeImpl, redditAbout: async () => null },
+		});
+		expect(seen.length).toBeGreaterThan(0);
+		for (const opts of seen) {
+			expect(opts.scrape).toBe(false);
+			expect(opts.limit).toBe(5);
+		}
 	});
 });

@@ -14,6 +14,27 @@
 import { promptOnce } from "../runtime/llm.ts";
 import type { DirectIdentifiers } from "./extract.ts";
 
+/* Report-wide confidence/risk badge + ordering vocabulary — the ONE definition,
+ * shared with the corroboration layer's renderer (same "low"/"medium"/"high"
+ * enum, same badges). */
+export const CONF_BADGE: Record<Finding["confidence"], string> = {
+  high: "🔴 HIGH",
+  medium: "🟡 MEDIUM",
+  low: "⚪ LOW",
+};
+
+export const RISK_BADGE: Record<StructuredFindings["overallRisk"], string> = {
+  high: "🔴 HIGH",
+  medium: "🟡 MEDIUM",
+  low: "🟢 LOW",
+};
+
+export const CONF_ORDER: Record<Finding["confidence"], number> = {
+  high: 0,
+  medium: 1,
+  low: 2,
+};
+
 export type FindingCategory =
   | "location"
   | "employer_or_school"
@@ -213,12 +234,16 @@ function permalinkInCorpus(candidate: string, validPerms: Set<string>): boolean 
 
 /** Build a CorpusManifest from raw Reddit posts + comments (pre-filter). */
 export function buildCorpusManifest(
-  items: Array<{ body?: string; title?: string; permalink?: string }>,
+  items: Array<{ body?: string; selftext?: string; title?: string; permalink?: string }>,
 ): CorpusManifest {
   const texts: string[] = [];
   const permalinks = new Set<string>();
   for (const it of items) {
-    texts.push(`${it.body ?? ""} ${it.title ?? ""}`);
+    // COMMENTS carry `body`; POSTS carry `selftext`. Reading only `body` meant a
+    // post's self-text was invisible to the corpus: identifiers disclosed
+    // inside a post never reached the corpus collection, and any structured
+    // finding quoting a post was dropped as unsupported evidence.
+    texts.push(`${it.body ?? it.selftext ?? ""} ${it.title ?? ""}`);
     if (it.permalink) permalinks.add(normalizePermalinkForValidation(it.permalink));
   }
   return { texts, permalinks };
@@ -373,24 +398,6 @@ ${SCHEMA_HINT}`;
 
   return parseWithRepair(text, onProgress);
 }
-
-const CONF_BADGE: Record<Finding["confidence"], string> = {
-  high: "🔴 HIGH",
-  medium: "🟡 MEDIUM",
-  low: "⚪ LOW",
-};
-
-const RISK_BADGE: Record<StructuredFindings["overallRisk"], string> = {
-  high: "🔴 HIGH",
-  medium: "🟡 MEDIUM",
-  low: "🟢 LOW",
-};
-
-const CONF_ORDER: Record<Finding["confidence"], number> = {
-  high: 0,
-  medium: 1,
-  low: 2,
-};
 
 /** Render structured findings as a markdown appendix. */
 export function renderStructuredFindings(sf: StructuredFindings): string {

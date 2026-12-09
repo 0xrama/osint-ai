@@ -14,69 +14,20 @@
  * evidence pass as real evidence. This module re-establishes the contract.
  *
  * It holds:
- *   - `EvidenceObservation`     — the immutable provenance unit (lineage IDs).
  *   - `IdentifierCollections`   — identifiers kept strictly separated by the
  *                                 source domain that produced them, so no one
  *                                 observation is ever counted under two
  *                                 corroboration domains. Merging for DISPLAY
  *                                 happens only at render time.
- *   - `AuditVerdict`            — the de-overloaded verdict: three orthogonal
+ *   - `AuditVerdict`            — the de-overloaded verdict: two orthogonal
  *                                 axes (exposure severity, attribution
- *                                 confidence, evidence quality) + a typed
- *                                 contradiction list. The legacy `overallRisk`
- *                                 enum is retained as a compatibility
- *                                 projection of `exposureSeverity`.
- *
- * Milestone 1 introduces these types and the lineage discipline that kills the
- * double-count / model-contamination / unvalidated-evidence failure modes.
- * Milestone 2 will attach full content hashes + run manifests for replayable
- * artifacts on top of the same shapes.
+ *                                 confidence) + a typed contradiction list.
+ *                                 The legacy `overallRisk` enum is retained as
+ *                                 a compatibility projection of
+ *                                 `exposureSeverity`.
  */
 
 import type { DirectIdentifiers } from "./extract.ts";
-
-/* ────────────────────────────────────────────────────────────────────────
- * Observation provenance
- * ──────────────────────────────────────────────────────────────────────── */
-
-/** The kind of source an observation was read from. */
-export type EvidenceSourceType =
-	| "reddit"
-	| "web-page"
-	| "search-snippet"
-	| "github-profile"
-	| "github-commit";
-
-/** How an identifier or signal was pulled out of its source. */
-export type ExtractionMethod = "regex" | "api-field" | "model";
-
-/** Lifecycle state of an observation as it moves toward attribution. */
-export type EvidenceStatus = "observed" | "candidate" | "corroborated" | "rejected";
-
-/** Which pipeline stage produced an observation. Maps 1:1 to the identifier
- *  collection it belongs in — the separation that prevents double-counting. */
-export type EvidenceStage = "corpus" | "web-sweep" | "github-pass" | "model-report";
-
-/**
- * One immutable observation backing an identifier or signal. The lineage unit.
- * Two identifiers that trace back to the same `id` are ONE observation, no
- * matter how many report containers repeat the value.
- *
- * (Milestone 1 carries the shape + stage tag; Milestone 2 fills `contentHash`
- *  and `retrievedAt` from real fetches for offline replay.)
- */
-export interface EvidenceObservation {
-	id: string;
-	sourceType: EvidenceSourceType;
-	sourceUrl?: string;
-	retrievedAt: string;
-	contentHash: string;
-	excerpt: string;
-	extractionMethod: ExtractionMethod;
-	stage: EvidenceStage;
-	status: EvidenceStatus;
-	parentEvidenceIds: string[];
-}
 
 /* ────────────────────────────────────────────────────────────────────────
  * Separated identifier collections
@@ -112,15 +63,29 @@ export interface IdentifierCollections {
 	modelMentioned: DirectIdentifiers;
 }
 
-/** Build an empty collection bag (useful for the no-corpus standard path). */
-export function emptyIdentifierCollections(): IdentifierCollections {
-	return {
-		corpus: { emails: [], socialHandles: [] },
-		web: { emails: [], socialHandles: [] },
-		github: { emails: [], socialHandles: [] },
-		twitter: { emails: [], socialHandles: [] },
-		modelMentioned: { emails: [], socialHandles: [] },
-	};
+/**
+ * Merge any number of identifier sets into one deduped set (emails by value,
+ * handles by platform + lowercased handle).
+ *
+ * The ONE merge implementation: the display projection below and the offline
+ * eval runner both call it. Used for DISPLAY and SCORING only — never as an
+ * input to corroboration, which must keep counting each observation under the
+ * single domain that produced it.
+ */
+export function mergeIdentifierSets(sets: DirectIdentifiers[]): DirectIdentifiers {
+	const emails = new Set<string>();
+	const handleKeys = new Set<string>();
+	const handles: DirectIdentifiers["socialHandles"] = [];
+	for (const di of sets) {
+		for (const e of di.emails) emails.add(e);
+		for (const h of di.socialHandles) {
+			const k = `${h.platform}:${h.handle.toLowerCase()}`;
+			if (handleKeys.has(k)) continue;
+			handleKeys.add(k);
+			handles.push(h);
+		}
+	}
+	return { emails: [...emails], socialHandles: handles };
 }
 
 /**
@@ -134,24 +99,9 @@ export function mergeIdentifiersForDisplay(
 	collections: IdentifierCollections,
 	includeModel = false,
 ): DirectIdentifiers {
-	const emails = new Set<string>();
-	const handleKeys = new Set<string>();
-	const handles: DirectIdentifiers["socialHandles"] = [];
-	const addDi = (di: DirectIdentifiers) => {
-		for (const e of di.emails) emails.add(e);
-		for (const h of di.socialHandles) {
-			const k = `${h.platform}:${h.handle.toLowerCase()}`;
-			if (handleKeys.has(k)) continue;
-			handleKeys.add(k);
-			handles.push(h);
-		}
-	};
-	addDi(collections.corpus);
-	addDi(collections.web);
-	addDi(collections.github);
-	addDi(collections.twitter);
-	if (includeModel) addDi(collections.modelMentioned);
-	return { emails: [...emails], socialHandles: handles };
+	const sets = [collections.corpus, collections.web, collections.github, collections.twitter];
+	if (includeModel) sets.push(collections.modelMentioned);
+	return mergeIdentifierSets(sets);
 }
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -165,14 +115,12 @@ export type VerdictLevel = "low" | "medium" | "high";
 export interface Contradiction {
 	/** the signal dimension that conflicts (location / employer / real_name / …) */
 	signalType: string;
-	/** human-readable description */
+	/** human-readable description, as rendered in the report */
 	description: string;
-	/** the disagreeing values */
-	values: string[];
 }
 
 /**
- * The de-overloaded audit verdict. Three orthogonal axes + contradictions.
+ * The de-overloaded audit verdict: two orthogonal axes + typed contradictions.
  *
  *   exposureSeverity      — how much the pseudonymous footprint leaks (the
  *                           legacy "overallRisk" ladder, retained as a
@@ -180,29 +128,34 @@ export interface Contradiction {
  *   attributionConfidence — how strongly the evidence resolves to ONE real
  *                           person (independent multi-domain identity anchors,
  *                           penalized by identity contradictions).
- *   evidenceQuality       — how well-supported the evidence base is overall
- *                           (validated, multi-domain, corroborated signals vs.
- *                           single-source / unvalidated / model-only).
  *
- * Replaces the overloaded single "risk" concept. `overallRisk` on
- * StructuredFindings / CorroborationResult is kept only as a backwards-
- * compatible projection of `exposureSeverity`.
+ * A third "evidence quality" axis and a 0–100 aggregate score used to live
+ * here. Both were derived from the same cluster fields as the two axes above,
+ * neither drove a decision, and the score's weights were uncalibratable
+ * magic numbers — so the calibrated ladder is the only exposure signal now.
+ * `overallRisk` on StructuredFindings / CorroborationResult is kept only as a
+ * backwards-compatible projection of `exposureSeverity`.
  */
 export interface AuditVerdict {
 	exposureSeverity: VerdictLevel;
 	attributionConfidence: VerdictLevel;
-	evidenceQuality: VerdictLevel;
 	contradictions: Contradiction[];
+}
+
+/**
+ * Signal types that directly attribute a real person. Single definition —
+ * the risk ladder and the verdict both consult it, so the two can never
+ * disagree about what counts as an identity anchor.
+ */
+export const STRONG_IDENTITY_SIGNALS = ["real_name", "email", "handle"] as const;
+
+export function isStrongIdentitySignal(signalType: string): boolean {
+	return (STRONG_IDENTITY_SIGNALS as readonly string[]).includes(signalType);
 }
 
 /** An all-low verdict with no contradictions (the safe default / empty state). */
 export function emptyVerdict(): AuditVerdict {
-	return {
-		exposureSeverity: "low",
-		attributionConfidence: "low",
-		evidenceQuality: "low",
-		contradictions: [],
-	};
+	return { exposureSeverity: "low", attributionConfidence: "low", contradictions: [] };
 }
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -222,53 +175,34 @@ export interface VerdictInput {
 		corroborating: boolean;
 		contradictions?: string[];
 	}>;
-	contradictionStrings: string[];
-	/** optional structured-evidence validation stats. */
-	evidenceValidation?: { checked: number; supported: number; unsupported: number };
-}
-
-/** Signal types that directly attribute a real person (drive attribution). */
-function isStrongIdentity(signalType: string): boolean {
-	return signalType === "real_name" || signalType === "email" || signalType === "handle";
-}
-
-/** Infer a signal-type tag from a free-form contradiction string. */
-function contradictionSignalType(desc: string): string {
-	const d = desc.toLowerCase();
-	if (d.includes("location") || d.includes("cit") || d.includes("geograph")) return "location";
-	if (d.includes("employer") || d.includes("compan") || d.includes("school")) return "employer";
-	if (d.includes("name")) return "real_name";
-	if (d.includes("age")) return "age";
-	return "general";
+	/** Typed contradictions as detected — never re-parsed from their prose. */
+	contradictions: Contradiction[];
 }
 
 /**
- * Derive the de-overloaded AuditVerdict from a corroboration result (+ optional
- * evidence-validation stats). Pure function of its inputs.
+ * Derive the de-overloaded AuditVerdict from a corroboration result. Pure
+ * function of its inputs.
  *
  *   exposureSeverity      ← the calibrated risk ladder (overallRisk).
  *   attributionConfidence ← presence of corroborated, cross-domain STRONG
  *                           identity anchors (name/email/handle), capped by
  *                           identity contradictions.
- *   evidenceQuality       ← breadth of multi-domain corroboration and the
- *                           fraction of validated (corpus-supported) evidence.
  */
 export function buildVerdict(input: VerdictInput): AuditVerdict {
 	const clusters = input.clusters ?? [];
+	const contradictions = input.contradictions ?? [];
 	const strongCorroborated = clusters.filter(
-		(c) => isStrongIdentity(c.signalType) && c.corroborating && c.independentSources >= 2,
+		(c) => isStrongIdentitySignal(c.signalType) && c.corroborating && c.independentSources >= 2,
 	);
 	const strongAny = clusters.filter(
-		(c) => isStrongIdentity(c.signalType) && c.independentSources >= 1,
+		(c) => isStrongIdentitySignal(c.signalType) && c.independentSources >= 1,
 	);
-	const multiDomain = clusters.filter((c) => c.domainCount >= 2);
 	const corroborated = clusters.filter((c) => c.corroborating);
 
 	// Identity contradictions cap attribution confidence.
-	const identityContradictions = input.contradictionStrings.filter((d) => {
-		const t = contradictionSignalType(d);
-		return t === "real_name" || t === "location" || t === "general";
-	});
+	const identityContradictions = contradictions.filter((c) =>
+		c.signalType === "real_name" || c.signalType === "location" || c.signalType === "general",
+	);
 
 	let attribution: VerdictLevel;
 	if (strongCorroborated.length >= 1 && identityContradictions.length === 0) {
@@ -280,25 +214,9 @@ export function buildVerdict(input: VerdictInput): AuditVerdict {
 	}
 	if (identityContradictions.length > 0 && attribution === "high") attribution = "medium";
 
-	// Evidence quality: breadth of multi-domain corroboration, penalized by the
-	// unsupported-evidence ratio from findings validation.
-	const v = input.evidenceValidation;
-	const unsupportedRatio = v && v.checked > 0 ? v.unsupported / v.checked : 0;
-	let quality: VerdictLevel;
-	if (multiDomain.length >= 3 && unsupportedRatio <= 0.1) quality = "high";
-	else if (corroborated.length >= 2 && unsupportedRatio <= 0.3) quality = "medium";
-	else quality = "low";
-
-	const contradictions: Contradiction[] = input.contradictionStrings.map((desc) => ({
-		signalType: contradictionSignalType(desc),
-		description: desc,
-		values: [],
-	}));
-
 	return {
 		exposureSeverity: input.overallRisk,
 		attributionConfidence: attribution,
-		evidenceQuality: quality,
 		contradictions,
 	};
 }

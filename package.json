@@ -9,11 +9,10 @@
     "init-env": "bun -e 'import { ensureEnvExample } from \"./src/runtime/config.ts\"; ensureEnvExample()'",
     "typecheck": "bunx tsc --noEmit",
     "lint": "bun run typecheck",
-    "test": "bun test"
+    "test": "bun test --isolate"
   },
   "dependencies": {
-    "openai": "^6.42.0",
-    "zod": "^4.4.3"
+    "openai": "^6.42.0"
   },
   "devDependencies": {
     "@types/bun": "latest",

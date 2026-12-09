@@ -24,7 +24,7 @@
  * It clusters assertions about the same entity (handle / email / location /
  * employer / real name / age), counts INDEPENDENT sources per cluster, maps the
  * source breakdown to a calibrated low/medium/high confidence, detects
- * contradictions, and produces a 0–100 exposure score + an `overallRisk`
+ * contradictions, and produces a calibrated `overallRisk`
  * ladder that `runAudit` reconciles into the report's headline risk.
  *
  * Purity contract: no fetch, no LLM, no `Date.now()` in the scoring path (the
@@ -35,13 +35,15 @@
  * `emptyFindings()` in findings.ts.
  */
 
-import { findHandleToken, normalizeHandleKey, type DirectIdentifiers } from "./extract.ts";
+import { mentionsHandleToken, normalizeHandleKey, type DirectIdentifiers } from "./extract.ts";
 import { rankHandles, type WebSweepResult } from "./web-sweep.ts";
 import { buildIdentityGraph, hasUnlinkedUsernameMatch, type IdentityGraph } from "./identity-graph.ts";
 import type { GitHubPassResult, GitHubIdentity } from "./github-pass.ts";
 import { isReclaimedHandle, type TwitterPassResult } from "./twitter-pass.ts";
-import type { StructuredFindings, Finding, FindingCategory } from "./findings.ts";
-import { buildVerdict, emptyVerdict, type AuditVerdict } from "./evidence.ts";
+import { BRIDGE_CONF_CLEAR } from "./web-sweep.ts";
+import { CONF_BADGE, CONF_ORDER, RISK_BADGE, type StructuredFindings, type Finding, type FindingCategory } from "./findings.ts";
+import { buildVerdict, emptyVerdict, isStrongIdentitySignal, type AuditVerdict, type Contradiction } from "./evidence.ts";
+import { isContentlessEmail } from "./text-heuristics.ts";
 
 /** The entity dimensions we cluster independent signals around. */
 export type SignalType =
@@ -54,6 +56,11 @@ export type SignalType =
 
 /** Confidence buckets — reuse the report-wide vocabulary. */
 export type Confidence = "low" | "medium" | "high";
+
+/** The observation domains that contribute sources to a cluster — the pipes
+ *  behind the `SourceBreakdown` fields (`reddit_evidence` arrives via
+ *  `reddit`). */
+type Domain = "reddit" | "web" | "github" | "direct" | "twitter";
 
 /** Which independent domains contributed to a cluster. Each field counts
  *  DISTINCT sources within that domain (not a boolean). `twitter` is OPTIONAL
@@ -103,8 +110,6 @@ export interface CorroborationCluster {
 /** The full corroboration verdict. */
 export interface CorroborationResult {
   clusters: CorroborationCluster[];
-  /** 0–100 deterministic aggregate exposure score */
-  score: number;
   /** mapped from clusters + contradictions to the report enum */
   overallRisk: Confidence;
   /** cross-type contradictions surfaced for the report (e.g. two cities) */
@@ -228,15 +233,6 @@ export function clamp(n: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, n));
 }
 
-/** GitHub-generated emails carry no identity — never cluster them. */
-function isContentlessEmail(email: string): boolean {
-  return (
-    /@users\.noreply\.github\.com$/i.test(email) ||
-    /@bots\.noreply\.github\.com$/i.test(email) ||
-    /^dependabot\[bot\]@/i.test(email)
-  );
-}
-
 /* ────────────────────────────────────────────────────────────────────────
  * Confidence calibration.
  * ──────────────────────────────────────────────────────────────────────── */
@@ -285,11 +281,6 @@ export function calibrateConfidence(
   return { confidence, independentSources, domainCount };
 }
 
-/** Signal types that directly attribute a real person (drive the risk ladder). */
-function strongIdentityType(t: SignalType): boolean {
-  return t === "real_name" || t === "email" || t === "handle";
-}
-
 /**
  * Corroboration bonus for a handle's sweep tier.
  *
@@ -297,7 +288,8 @@ function strongIdentityType(t: SignalType): boolean {
  * 1.0 > own link-aggregator 0.9 > own platform profile 0.8 > third-party
  * 0.5, +0.2 reciprocal, capped at 1.0) — the project's single strongest
  * attribution lead. Give it a small bonus only when it clears the sweep's
- * low-confidence band. A tier bonus is a heuristic, not another observation;
+ * low-confidence band (BRIDGE_CONF_CLEAR, the same edge the report's
+ * MEDIUM label uses). A tier bonus is a heuristic, not another observation;
  * a single page should not turn into high-confidence attribution.
  */
 function bridgeTierBonus(
@@ -308,18 +300,30 @@ function bridgeTierBonus(
   // Unenriched evidence (no confidence attached) is graded as an own-profile
   // mention — the typical shape.
   const conf = bridgeConfidence ?? 0.8;
-  return conf >= 0.6 ? 1 : 0;
+  return conf >= BRIDGE_CONF_CLEAR ? 1 : 0;
 }
 
 /* ────────────────────────────────────────────────────────────────────────
  * Contradiction detection + overallRisk ladder.
  * ──────────────────────────────────────────────────────────────────────── */
 
-const CONF_ORDER: Record<Confidence, number> = { high: 0, medium: 1, low: 2 };
+// CONF_ORDER (and the render badges) come from findings.ts — the report-wide
+// low/medium/high vocabulary, defined once.
 
 /** Order confidence so "high" is the strongest (low < medium < high). */
 export function maxRisk(a: Confidence, b: Confidence): Confidence {
   return CONF_ORDER[a] <= CONF_ORDER[b] ? a : b;
+}
+
+/** Stable total order over clusters: high confidence first, then more
+ *  independent sources, then key — the ONE comparator behind both the
+ *  result ordering and the renderer's table. */
+function compareClusters(a: CorroborationCluster, b: CorroborationCluster): number {
+  return (
+    CONF_ORDER[a.confidence] - CONF_ORDER[b.confidence] ||
+    b.independentSources - a.independentSources ||
+    a.key.localeCompare(b.key)
+  );
 }
 
 /**
@@ -337,7 +341,7 @@ export function mapOverallRisk(
   const high = clusters.filter((c) => c.confidence === "high");
   const med = clusters.filter((c) => c.confidence === "medium");
   const strongIdentity = high.some(
-    (c) => strongIdentityType(c.signalType) && c.independentSources >= 2,
+    (c) => isStrongIdentitySignal(c.signalType) && c.independentSources >= 2,
   );
 
   let risk: Confidence;
@@ -368,7 +372,7 @@ interface ClusterAccumulator {
   /** canonical display value (best-scoring surface form seen) */
   value: string;
   /** domain of the current best display value */
-  displayDomain: "reddit" | "web" | "github" | "direct" | "twitter";
+  displayDomain: Domain;
   reddit: Set<string>;
   web: Set<string>;
   github: Set<string>;
@@ -376,8 +380,6 @@ interface ClusterAccumulator {
   twitter: Set<string>;
   evidence: string[];
   rawValues: Set<string>;
-  /** GitHub anchor string when the account-created date exists (for age check) */
-  accountCreated?: string;
   /** handle tier from rankHandles (bridge / cross-platform cluster) */
   tier?: "bridge" | "cross-platform cluster";
   /** the sweep's deterministic confidence for the bridge evidence (max entry) */
@@ -389,11 +391,7 @@ function isEmptyBreakdown(b: SourceBreakdown): boolean {
 }
 
 /** Add a source identifier to a cluster's domain set (dedup intrinsic). */
-function addSource(
-  acc: ClusterAccumulator,
-  domain: "reddit" | "web" | "github" | "direct" | "twitter",
-  id: string,
-): void {
+function addSource(acc: ClusterAccumulator, domain: Domain, id: string): void {
   if (!id) return;
   acc[domain].add(id);
 }
@@ -426,18 +424,6 @@ function normPermalink(permalink: string): string {
     .toLowerCase();
 }
 
-/**
- * Word-boundary mention test for a handle spelling in free text — the
- * canonical rule from extract.ts (`handleTokenSource`), shared with the
- * sweep's bridges, the identity graph's disclosure edges and the Twitter
- * triage. A handle inside a path/query fragment (`/xyz42/i/`, `?id=xyz42`)
- * or a neighbouring handle (`xyz42-alt`) does NOT count, while `@xyz42`,
- * `[xyz42]`, `"xyz42"` and bare ` xyz42 ` do.
- */
-function mentionsHandleToken(text: string, handle: string): boolean {
-  return findHandleToken(text, handle) >= 0;
-}
-
 /** Short verbatim snippet around the first occurrence of `handle` — evidence
  *  for corpus-mention sources that have no permalink. */
 function mentionSnippet(text: string, handle: string): string {
@@ -448,15 +434,25 @@ function mentionSnippet(text: string, handle: string): string {
   return text.slice(start, end).replace(/\s+/g, " ").trim();
 }
 
-function finalizeCluster(acc: ClusterAccumulator): CorroborationCluster {
-  const breakdown: SourceBreakdown = {
+/** Capped per-domain source counts for an accumulator. */
+function sourceBreakdownOf(acc: ClusterAccumulator): SourceBreakdown {
+  return {
     reddit_evidence: Math.min(acc.reddit.size, REDDIT_CAP),
     web: Math.min(acc.web.size, WEB_CAP),
     github: Math.min(acc.github.size, GITHUB_CAP),
     direct: Math.min(acc.direct.size, DIRECT_CAP),
     twitter: Math.min(acc.twitter.size, TWITTER_CAP),
   };
-  const extra = 0;
+}
+
+/**
+ * Freeze an accumulator into a cluster. `extra` carries the context-dependent
+ * signal/tier bonus so calibration happens ONCE here — the caller used to
+ * calibrate with 0 and then recompute and overwrite confidence /
+ * independentSources / domainCount with the bonus applied.
+ */
+function finalizeCluster(acc: ClusterAccumulator, extra = 0): CorroborationCluster {
+  const breakdown = sourceBreakdownOf(acc);
   const { confidence, independentSources, domainCount } = calibrateConfidence(breakdown, extra);
   const cluster: CorroborationCluster = {
     key: acc.key,
@@ -509,7 +505,7 @@ function computeInner(
     norm: string;
     /** surface display value (longest wins) */
     display: string;
-    domain: "reddit" | "web" | "github" | "direct" | "twitter";
+    domain: Domain;
     /** source identifier within its domain */
     sourceId: string;
     /** extra evidence string for the cluster */
@@ -522,6 +518,12 @@ function computeInner(
   };
 
   const candidates: Candidate[] = [];
+
+  /** Distinct normalized evidence permalinks of a finding — one independent
+   *  Reddit source each (used by both the claim loop and the handle-disclosure
+   *  join below). */
+  const evidencePermalinks = (f: Finding): string[] =>
+    [...new Set((f?.evidence ?? []).map((e) => normPermalink(String(e?.permalink ?? ""))).filter(Boolean))];
 
   // --- Structured findings (Reddit domain, permalinks) ---
   const findings: Finding[] = structured?.findings ?? [];
@@ -536,12 +538,10 @@ function computeInner(
     const claim = String(f?.claim ?? "").trim();
     if (!claim) continue;
 
-    const permalinks = (f?.evidence ?? [])
-      .map((e) => normPermalink(String(e?.permalink ?? "")))
-      .filter(Boolean);
     // Distinct permalinks = independent Reddit sources. A finding with a claim
     // but no permalinks still counts as 1 weak source (never silently vanishes).
-    const perms = permalinks.length > 0 ? [...new Set(permalinks)] : [""];
+    const permalinks = evidencePermalinks(f);
+    const perms = permalinks.length > 0 ? permalinks : [""];
     const norm = normalizeClaimValue(signalType, claim);
 
     for (const p of perms) {
@@ -755,6 +755,13 @@ function computeInner(
   // --- Twitter pass (twitter domain: profile reads + alt-account candidates) ---
   const twitter = input.twitter;
   const twitterHandleCreated = new Map<string, string>(); // norm -> createdAtISO
+  /** Display name → real_name candidate guard (profile + alt accounts): a
+   *  multi-token name with ≥2 substantial tokens that doesn't echo the
+   *  handle — the "0x handle with an Indian-name display name" signature. */
+  const isDisplayNameLeak = (name: string, handleNorm: string): boolean =>
+    /\s/.test(name) &&
+    name.split(/\s+/).filter((t) => t.length >= 2).length >= 2 &&
+    normalizeHandleKey(name) !== handleNorm;
   for (const r of twitter?.results ?? []) {
     const p = r.profile;
     if (!p) continue;
@@ -784,11 +791,7 @@ function computeInner(
     // Display name → real_name candidate (multi-token names that don't echo
     // the handle — the "0x handle with an Indian-name display name" signature).
     const name = String(p.name ?? "").trim();
-    if (
-      /\s/.test(name) &&
-      name.split(/\s+/).filter((t) => t.length >= 2).length >= 2 &&
-      normalizeHandleKey(name) !== norm
-    ) {
+    if (isDisplayNameLeak(name, norm)) {
       candidates.push({
         signalType: "real_name",
         norm: normalizeName(name),
@@ -823,11 +826,7 @@ function computeInner(
         platform: "x",
       });
       const altName = String(alt.profile.name ?? "").trim();
-      if (
-        /\s/.test(altName) &&
-        altName.split(/\s+/).filter((t) => t.length >= 2).length >= 2 &&
-        normalizeHandleKey(altName) !== altNorm
-      ) {
+      if (isDisplayNameLeak(altName, altNorm)) {
         candidates.push({
           signalType: "real_name",
           norm: normalizeName(altName),
@@ -872,11 +871,22 @@ function computeInner(
   // Exact-keyed clusters: handles + emails.
   const clusters = new Map<string, ClusterAccumulator>();
 
+  /** Display-value preference — the ONE rule (typed entity fields beat
+   *  verbose LLM claim sentences; among equals, the longest wins), applied
+   *  both when a cluster is re-seen and when a fuzzy candidate merges in. */
+  const preferDisplay = (acc: ClusterAccumulator, domain: Domain, display: string): void => {
+    if (displayScore(domain, display) > displayScore(acc.displayDomain, acc.value)) {
+      acc.value = display;
+      acc.displayDomain = domain;
+    }
+    acc.rawValues.add(display);
+  };
+
   const findOrCreate = (
     signalType: SignalType,
     norm: string,
     display: string,
-    domain: "reddit" | "web" | "github" | "direct" | "twitter" = "web",
+    domain: Domain = "web",
   ): ClusterAccumulator => {
     const key = `${signalType}:${norm}`;
     let acc = clusters.get(key);
@@ -896,19 +906,14 @@ function computeInner(
       };
       clusters.set(key, acc);
     } else {
-      // Prefer typed fields over claim sentences; among equals, the longest.
-      if (displayScore(domain, display) > displayScore(acc.displayDomain, acc.value)) {
-        acc.value = display;
-        acc.displayDomain = domain;
-      }
-      acc.rawValues.add(display);
+      preferDisplay(acc, domain, display);
     }
     return acc;
   };
 
   const addToCluster = (
     acc: ClusterAccumulator,
-    domain: "reddit" | "web" | "github" | "direct" | "twitter",
+    domain: Domain,
     sourceId: string,
     evidence: string,
   ) => {
@@ -938,7 +943,7 @@ function computeInner(
 
   const handleSources = new Map<
     string,
-    Array<{ domain: "reddit" | "web" | "github" | "direct" | "twitter"; sourceId: string; evidence: string }>
+    Array<{ domain: Domain; sourceId: string; evidence: string }>
   >();
   for (const c of candidates) {
     if (c.signalType !== "handle") continue;
@@ -1020,11 +1025,7 @@ function computeInner(
     if (cat !== "cross_platform_handle" && cat !== "external_link") continue;
     const claim = String(f?.claim ?? "");
     if (!claim) continue;
-    const permalinks = [...new Set(
-      (f?.evidence ?? [])
-        .map((e) => normPermalink(String(e?.permalink ?? "")))
-        .filter(Boolean),
-    )];
+    const permalinks = evidencePermalinks(f);
     if (permalinks.length === 0) continue;
     for (const { acc, norm } of handleClusterNorms()) {
       const spellings = [...acc.rawValues, norm].filter(Boolean);
@@ -1064,53 +1065,33 @@ function computeInner(
       if (!c.norm) continue;
       matched = findOrCreate(c.signalType, c.norm, c.display, c.domain);
     } else {
-      // Prefer typed fields over claim sentences; among equals, the longest.
-      if (displayScore(c.domain, c.display) > displayScore(matched.displayDomain, matched.value)) {
-        matched.value = c.display;
-        matched.displayDomain = c.domain;
-      }
-      matched.rawValues.add(c.display);
+      preferDisplay(matched, c.domain, c.display);
     }
     addToCluster(matched, c.domain, c.sourceId, c.evidence);
-  }
-
-  // Attach GitHub account-created year to age clusters for contradiction math.
-  for (const id of ghIdentities) {
-    const login = String(id?.login ?? "").toLowerCase();
-    if (!id?.accountCreated) continue;
-    for (const acc of clusters.values()) {
-      if (acc.signalType === "age" && login) {
-        acc.accountCreated ??= id.accountCreated;
-      }
-    }
   }
 
   /* ── Finalize + calibrate clusters ── */
   const finalClusters: CorroborationCluster[] = [];
   for (const acc of clusters.values()) {
-    const fc = finalizeCluster(acc);
-    // Apply signal-type / tier bonuses that depend on context (not in the pure
-    // calibrateConfidence function).
+    // Context-dependent bonuses that the pure calibrateConfidence cannot see.
+    // Computed BEFORE finalizing so the cluster is calibrated exactly once.
+    const breakdown = sourceBreakdownOf(acc);
+    // Free-mail flag: absent evidence means "assume freemail", i.e. no
+    // custom-domain bonus — never award a bonus on a guess.
+    const freemail = acc.signalType === "email"
+      ? webSweep?.identifierSources?.freemail?.[acc.value] ?? true
+      : undefined;
     let extra = 0;
-    if (fc.signalType === "email" && !isEmptyBreakdown(fc.sourceBreakdown)) {
-      const email = acc.value;
-      const freemail = webSweep?.identifierSources?.freemail?.[email] ?? true;
-      if (!freemail) extra += 1; // custom-domain email: stronger anchor
+    if (acc.signalType === "email" && freemail === false && !isEmptyBreakdown(breakdown)) {
+      extra += 1; // custom-domain email: stronger anchor
     }
-    if (fc.signalType === "handle" && acc.tier) {
+    if (acc.signalType === "handle" && acc.tier) {
       // Weighted by the sweep's own bridge confidence — see bridgeTierBonus.
       extra += bridgeTierBonus(acc.tier, acc.bridgeConfidence);
     }
-    if (extra !== 0) {
-      const recalced = calibrateConfidence(fc.sourceBreakdown, extra);
-      fc.confidence = recalced.confidence;
-      fc.independentSources = recalced.independentSources;
-      fc.domainCount = recalced.domainCount;
-    }
+    const fc = finalizeCluster(acc, extra);
     // Email free-mail flag for renderer + tests.
-    if (fc.signalType === "email") {
-      fc.freemail = webSweep?.identifierSources?.freemail?.[fc.value] ?? true;
-    }
+    if (freemail !== undefined) fc.freemail = freemail;
     finalClusters.push(fc);
   }
 
@@ -1142,65 +1123,55 @@ function computeInner(
   }
 
   /* ── Contradiction detection ── */
-  const contradictions: string[] = [];
+  // Table-driven: the three intra-type rules differ only in which clusters may
+  // conflict and how many independent sources each side needs before the
+  // disagreement is worth reporting. Typed records are kept so the verdict
+  // never has to re-parse its own prose to recover the signal type.
+  const contradictions: Contradiction[] = [];
+
+  interface ConflictRule {
+    signalType: SignalType;
+    label: string;
+    minSources: number;
+    /** Extra guard: return false when the two values are compatible. */
+    conflicts?: (a: CorroborationCluster, b: CorroborationCluster) => boolean;
+  }
 
   // Intra-type: location / employer / real_name (clusters that didn't merge).
   const byType = (t: SignalType) => finalClusters.filter((c) => c.signalType === t);
-  const locationClusters = byType("location");
-  if (locationClusters.length >= 2) {
+  const CONFLICT_RULES: ConflictRule[] = [
+    { signalType: "location", label: "locations", minSources: 1 },
+    { signalType: "employer", label: "employers", minSources: 2 },
+    {
+      signalType: "real_name",
+      label: "real names",
+      minSources: 1,
+      // Two names sharing a token ("Rohan Sharma" / "R. Sharma") are two
+      // renderings of one person, not a contradiction.
+      conflicts: (a, b) => !nameTokens(a.value).some((t) => nameTokens(b.value).includes(t)),
+    },
+  ];
+
+  for (const rule of CONFLICT_RULES) {
+    const clusters = byType(rule.signalType);
+    if (clusters.length < 2) continue;
     const pairs: string[] = [];
-    for (let i = 0; i < locationClusters.length; i++) {
-      for (let j = i + 1; j < locationClusters.length; j++) {
-        const a = locationClusters[i];
-        const b = locationClusters[j];
-        if (a.independentSources >= 1 && b.independentSources >= 1) {
-          pairs.push(`${a.value} vs ${b.value}`);
-          a.contradictions = [...(a.contradictions ?? []), b.value];
-          b.contradictions = [...(b.contradictions ?? []), a.value];
-        }
+    for (let i = 0; i < clusters.length; i++) {
+      for (let j = i + 1; j < clusters.length; j++) {
+        const a = clusters[i];
+        const b = clusters[j];
+        if (a.independentSources < rule.minSources || b.independentSources < rule.minSources) continue;
+        if (rule.conflicts && !rule.conflicts(a, b)) continue;
+        pairs.push(`${a.value} vs ${b.value}`);
+        a.contradictions = [...(a.contradictions ?? []), b.value];
+        b.contradictions = [...(b.contradictions ?? []), a.value];
       }
     }
     if (pairs.length > 0) {
-      contradictions.push(`Conflicting locations: ${pairs.sort().join("; ")}`);
-    }
-  }
-  const employerClusters = byType("employer");
-  if (employerClusters.length >= 2) {
-    const pairs: string[] = [];
-    for (let i = 0; i < employerClusters.length; i++) {
-      for (let j = i + 1; j < employerClusters.length; j++) {
-        const a = employerClusters[i];
-        const b = employerClusters[j];
-        if (a.independentSources >= 2 && b.independentSources >= 2) {
-          pairs.push(`${a.value} vs ${b.value}`);
-          a.contradictions = [...(a.contradictions ?? []), b.value];
-          b.contradictions = [...(b.contradictions ?? []), a.value];
-        }
-      }
-    }
-    if (pairs.length > 0) {
-      contradictions.push(`Conflicting employers: ${pairs.sort().join("; ")}`);
-    }
-  }
-  const nameClusters = byType("real_name");
-  if (nameClusters.length >= 2) {
-    const pairs: string[] = [];
-    for (let i = 0; i < nameClusters.length; i++) {
-      for (let j = i + 1; j < nameClusters.length; j++) {
-        const a = nameClusters[i];
-        const b = nameClusters[j];
-        const aTok = nameTokens(a.value);
-        const bTok = nameTokens(b.value);
-        const shared = aTok.some((t) => bTok.includes(t));
-        if (!shared && a.independentSources >= 1 && b.independentSources >= 1) {
-          pairs.push(`${a.value} vs ${b.value}`);
-          a.contradictions = [...(a.contradictions ?? []), b.value];
-          b.contradictions = [...(b.contradictions ?? []), a.value];
-        }
-      }
-    }
-    if (pairs.length > 0) {
-      contradictions.push(`Conflicting real names: ${pairs.sort().join("; ")}`);
+      contradictions.push({
+        signalType: rule.signalType,
+        description: `Conflicting ${rule.label}: ${pairs.sort().join("; ")}`,
+      });
     }
   }
 
@@ -1217,53 +1188,37 @@ function computeInner(
       if (createdYear <= 0) continue;
       const openAge = age - (currentYear - createdYear);
       if (openAge < 8 || age < 10 || age > 100) {
-        contradictions.push(
-          `Age estimate (${age}) inconsistent with GitHub account created ${createdYear}`,
-        );
+        contradictions.push({
+          signalType: "age",
+          description: `Age estimate (${age}) inconsistent with GitHub account created ${createdYear}`,
+        });
         ageCl.contradictions = [...(ageCl.contradictions ?? []), `GitHub account created ${createdYear}`];
       }
     }
   }
 
   // Dedupe contradictions (stable).
-  const uniqueContradictions = [...new Set(contradictions)].sort();
-
-  /* ── Score (0–100 advisory exposure gauge) ── */
-  let score = 0;
-  for (const c of finalClusters) {
-    const baseWeight =
-      c.confidence === "high" ? 22 : c.confidence === "medium" ? 12 : 4;
-    const identityMult = strongIdentityType(c.signalType) ? 1.3 : 1.0;
-    const contradPenalty = (c.contradictions?.length ?? 0) > 0 ? 4 : 0;
-    score += baseWeight * identityMult - contradPenalty;
-  }
-  score = clamp(Math.round(score), 0, 100);
+  const uniqueContradictions = [...new Set(contradictions.map((c) => c.description))].sort();
+  const typedContradictions = contradictions.filter(
+    (c, i, all) => all.findIndex((x) => x.description === c.description) === i,
+  );
 
   const overallRisk = mapOverallRisk(finalClusters, uniqueContradictions);
 
   const verdict = buildVerdict({
     overallRisk,
     clusters: finalClusters,
-    contradictionStrings: uniqueContradictions,
-    evidenceValidation: structured?.evidenceValidation,
+    contradictions: typedContradictions,
   });
 
   return {
-    clusters: finalClusters.sort(
-      (a, b) =>
-        CONF_ORDER[a.confidence] - CONF_ORDER[b.confidence] ||
-        b.independentSources - a.independentSources ||
-        a.key.localeCompare(b.key),
-    ),
-    score,
+    clusters: finalClusters.sort(compareClusters),
     overallRisk,
     contradictions: uniqueContradictions,
     warnings: [...new Set(warnings)].sort(),
     verdict,
   };
 }
-
-/** Containment / token-overlap predicate for fuzzy cluster merging. */
 
 /**
  * All comma-split location segments, lowercased/trimmed, parentheticals
@@ -1280,6 +1235,7 @@ function locationSegments(raw: string): string[] {
     .filter(Boolean);
 }
 
+/** Containment / token-overlap predicate for fuzzy cluster merging. */
 function signalValuesOverlap(
   signalType: SignalType,
   existingValue: string,
@@ -1333,7 +1289,7 @@ function signalValuesOverlap(
 /** Display-value preference: typed entity fields (GitHub/web/twitter/direct)
  * beat verbose LLM claim sentences; among equals, longer (more specific)
  * wins. */
-function displayScore(domain: "reddit" | "web" | "github" | "direct" | "twitter", display: string): number {
+function displayScore(domain: Domain, display: string): number {
   const isClaim = domain === "reddit";
   return (isClaim ? 0 : 1) * 1000 + (isClaim ? -display.length : display.length);
 }
@@ -1347,9 +1303,8 @@ function normalizeClaimValue(signalType: SignalType, claim: string): string {
       return normalizeEmployer(claim);
     case "real_name":
       return normalizeName(claim);
-    case "age":
-      return claim.trim().toLowerCase();
     default:
+      // age (and anything else): the raw claim surface, lowercased.
       return claim.trim().toLowerCase();
   }
 }
@@ -1359,7 +1314,7 @@ function normalizeClaimValue(signalType: SignalType, claim: string): string {
  * ──────────────────────────────────────────────────────────────────────── */
 
 function emptyCorroboration(): CorroborationResult {
-  return { clusters: [], score: 0, overallRisk: "low", contradictions: [], warnings: [], verdict: emptyVerdict() };
+  return { clusters: [], overallRisk: "low", contradictions: [], warnings: [], verdict: emptyVerdict() };
 }
 
 /**
@@ -1381,18 +1336,6 @@ export function computeCorroboration(
  * Markdown renderer (style-matched to renderWebSweepBlock/renderGitHubBlock).
  * ──────────────────────────────────────────────────────────────────────── */
 
-const CONF_BADGE: Record<Confidence, string> = {
-  high: "🔴 HIGH",
-  medium: "🟡 MEDIUM",
-  low: "⚪ LOW",
-};
-
-const RISK_BADGE: Record<Confidence, string> = {
-  high: "🔴 HIGH",
-  medium: "🟡 MEDIUM",
-  low: "🟢 LOW",
-};
-
 const SIGNAL_LABEL: Record<SignalType, string> = {
   location: "location",
   employer: "employer",
@@ -1409,13 +1352,13 @@ export function renderCorroborationBlock(result: CorroborationResult): string {
   lines.push(`## Cross-Signal Corroboration`);
   lines.push("");
   lines.push(
-    `*Deterministic fusion pass (no LLM) — clusters independent signals that assert the same entity, counts corroborating sources across Reddit evidence, the web sweep, the GitHub pass, the Twitter pass, and regex identifiers, and emits calibrated confidence. ${result.clusters.length} cluster(s), ${result.contradictions.length} contradiction(s). Overall corroborated risk: ${RISK_BADGE[result.overallRisk]}. Exposure score: ${result.score}/100.*`,
+    `*Deterministic fusion pass (no LLM) — clusters independent signals that assert the same entity, counts corroborating sources across Reddit evidence, the web sweep, the GitHub pass, the Twitter pass, and regex identifiers, and emits calibrated confidence. ${result.clusters.length} cluster(s), ${result.contradictions.length} contradiction(s). Overall corroborated risk: ${RISK_BADGE[result.overallRisk]}.*`,
   );
   lines.push("");
 
   const v = result.verdict;
   lines.push(
-    `**Verdict** — exposure severity: **${v.exposureSeverity}** · attribution confidence: **${v.attributionConfidence}** · evidence quality: **${v.evidenceQuality}**`,
+    `**Verdict** — exposure severity: **${v.exposureSeverity}** · attribution confidence: **${v.attributionConfidence}**`,
   );
   lines.push("");
 
@@ -1425,12 +1368,7 @@ export function renderCorroborationBlock(result: CorroborationResult): string {
     lines.push(`| Confidence | Type | Value | Sources | Domains | Breakdown | Flags |`);
     lines.push(`|------------|------|-------|---------|---------|-----------|-------|`);
 
-    const sorted = [...result.clusters].sort(
-      (a, b) =>
-        CONF_ORDER[a.confidence] - CONF_ORDER[b.confidence] ||
-        b.independentSources - a.independentSources ||
-        a.key.localeCompare(b.key),
-    );
+    const sorted = [...result.clusters].sort(compareClusters);
 
     for (const c of sorted) {
       const breakdownParts: string[] = [];

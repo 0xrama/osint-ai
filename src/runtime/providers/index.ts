@@ -30,47 +30,87 @@ import type { LLMClient, Provider } from "./types.ts";
 
 export type { Provider, LLMClient, LLMMessage, ToolCall, CompleteParams, AgentStepParams, AgentStepResult } from "./types.ts";
 
+/** Accepted provider spellings → canonical Provider. Aliases exist so
+ *  operators can type the short form (--provider claude, codex, agy). */
+const PROVIDER_ALIASES: Record<string, Provider> = {
+  openai: "openai",
+  "claude-code": "claude-code",
+  claudecode: "claude-code",
+  claude: "claude-code",
+  "codex-cli": "codex-cli",
+  codexcli: "codex-cli",
+  codex: "codex-cli",
+  pi: "pi",
+  antigravity: "antigravity",
+  antigrav: "antigravity",
+  agy: "antigravity",
+};
+
 function normalizeProvider(value: string): Provider {
-  const p = value.trim().toLowerCase();
-  if (
-    p === "openai" ||
-    p === "claude-code" ||
-    p === "claudecode" ||
-    p === "claude" ||
-    p === "codex-cli" ||
-    p === "codexcli" ||
-    p === "codex" ||
-    p === "pi" ||
-    p === "antigravity" ||
-    p === "antigrav" ||
-    p === "agy"
-  ) {
-    if (p === "claudecode" || p === "claude") return "claude-code";
-    if (p === "codexcli" || p === "codex") return "codex-cli";
-    if (p === "antigrav" || p === "agy") return "antigravity";
-    return p as Provider;
-  }
+  const key = value.trim().toLowerCase();
+  if (Object.hasOwn(PROVIDER_ALIASES, key)) return PROVIDER_ALIASES[key];
   throw new Error(
     `Unknown LLM provider "${value}". Use "openai", "claude-code", "codex-cli", "pi", or "antigravity".`,
   );
 }
 
+/** A captured environment. The panel resolves a job's EFFECTIVE provider at
+ *  enqueue time against a boot-time snapshot of this shape, because a running
+ *  scan mutates process.env for its own run (see web/scan-worker.ts). */
+export type EnvLike = Record<string, string | undefined>;
+
 /**
- * Resolve the active provider. `overrides.provider` (from --provider) wins,
- * then LLM_PROVIDER env, then auto-detect from credentials.
+ * Resolve the active provider. `overrides.provider` (from --provider or a
+ * job's saved snapshot) wins, then LLM_PROVIDER, then auto-detect from
+ * credentials.
+ *
+ * `overrides.env` reads a captured environment instead of the live
+ * process.env. That is how the web panel asks "what would a scan with these
+ * options actually run?" without racing the scan that is currently mutating
+ * process.env for its own run.
  */
-export function resolveProvider(overrides: { provider?: string } = {}): Provider {
-  const explicit = overrides.provider ?? process.env.LLM_PROVIDER;
+export function resolveProvider(overrides: { provider?: string; env?: EnvLike } = {}): Provider {
+  const env = overrides.env ?? process.env;
+  const explicit = overrides.provider ?? env.LLM_PROVIDER;
   if (explicit) return normalizeProvider(explicit);
 
-  if (process.env.OPENAI_API_KEY || process.env.OPENAI_BASE_URL) return "openai";
+  if (env.OPENAI_API_KEY || env.OPENAI_BASE_URL) return "openai";
 
   // No API credentials present → fall back to the Claude Code CLI session.
   return "claude-code";
 }
 
+/**
+ * The env var that overrides the model for a provider. ONE definition, shared
+ * by the per-run environment application (web/scan-worker.ts) and
+ * resolveModel() — a second copy would drift (see gotcha 9 in AGENTS.md).
+ */
+export function modelEnvKey(provider: Provider): string {
+  switch (provider) {
+    case "openai":
+      return "OPENAI_MODEL";
+    case "claude-code":
+      return "CLAUDE_CODE_MODEL";
+    case "codex-cli":
+      return "CODEX_CLI_MODEL";
+    case "pi":
+      return "PI_MODEL";
+    case "antigravity":
+      return "ANTIGRAVITY_MODEL";
+  }
+}
+
 let cachedClient: LLMClient | null = null;
 let cachedProvider: Provider | null = null;
+
+/** CLI backend constructors by provider — they differ only in argv/stdin
+ *  assembly (their shared spawn/timeout/ReAct plumbing is CliClientBase). */
+const CLI_CLIENTS: Record<Exclude<Provider, "openai">, new () => LLMClient> = {
+  "claude-code": ClaudeCodeClient,
+  "codex-cli": CodexCliClient,
+  pi: PiClient,
+  antigravity: AntigravityClient,
+};
 
 /**
  * True when web research should go through the Firecrawl MCP server (claude-code
@@ -121,16 +161,15 @@ export function getLLMClient(overrides: { provider?: string } = {}): LLMClient {
 
   if (provider === "openai") {
     const { apiKey, baseURL } = runtimeConfig.llm;
-    const sdk = new OpenAI({ apiKey, baseURL });
+    // `maxRetries: 0` is load-bearing, not cosmetic: the SDK retries 429/5xx/
+    // transport errors internally, and those retries are invisible to the scan
+    // budget — a one-call budget could still hit the endpoint three times.
+    // Every retry goes through OpenAILLMClient.createCompletion() instead,
+    // where each attempt charges an LLM slot and the wait is abortable.
+    const sdk = new OpenAI({ apiKey, baseURL, maxRetries: 0 });
     cachedClient = new OpenAILLMClient(sdk, process.env.OPENAI_MODEL?.trim() || "(role-based)");
-  } else if (provider === "claude-code") {
-    cachedClient = new ClaudeCodeClient("(claude-code default)");
-  } else if (provider === "codex-cli") {
-    cachedClient = new CodexCliClient("(codex-cli default)");
-  } else if (provider === "pi") {
-    cachedClient = new PiClient("(pi default)");
   } else {
-    cachedClient = new AntigravityClient("(antigravity default)");
+    cachedClient = new CLI_CLIENTS[provider]();
   }
   cachedProvider = provider;
   return cachedClient;
@@ -142,12 +181,7 @@ export function getLLMClient(overrides: { provider?: string } = {}): LLMClient {
  */
 export function assertLLMConfig(overrides: { provider?: string } = {}): void {
   const provider = resolveProvider(overrides);
-  if (
-    provider === "claude-code" ||
-    provider === "codex-cli" ||
-    provider === "pi" ||
-    provider === "antigravity"
-  ) {
+  if (provider !== "openai") {
     // No API credentials required; the CLI binary is checked at spawn time.
     return;
   }

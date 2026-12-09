@@ -29,15 +29,13 @@ export { parseToolCalls, renderConversation } from "./text-react.ts";
 
 export class ClaudeCodeClient extends CliClientBase {
   readonly label = "claude-code";
-  readonly model: string;
-  private readonly bin: string;
-  private readonly timeoutMs: number;
 
-  constructor(model: string) {
-    super();
-    this.bin = env("CLAUDE_CODE_BIN", "claude");
-    this.model = model;
-    this.timeoutMs = readTimeoutMs("CLAUDE_CODE_TIMEOUT_MS");
+  constructor(model = "(claude-code default)") {
+    super({
+      model,
+      bin: env("CLAUDE_CODE_BIN", "claude"),
+      timeoutMs: readTimeoutMs("CLAUDE_CODE_TIMEOUT_MS"),
+    });
   }
 
   /** Run `claude -p` once and return its stdout. */

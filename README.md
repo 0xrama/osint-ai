@@ -84,7 +84,8 @@ Run the local dashboard to browse older reports or start a scan:
 bun run dashboard
 ```
 
-It serves `http://localhost:4173` by default. Set `DASHBOARD_PORT` to use a
+It binds to `http://127.0.0.1:4173` (loopback only — the panel has no auth and
+reads the whole report archive). Set `DASHBOARD_PORT` to use a
 different port. The dashboard reads existing files from `reports/`, opens
 Markdown/JSON reports, compares identifier overlap between reports, and launches
 new scans through the backend pipeline. Scan options, including provider, model,

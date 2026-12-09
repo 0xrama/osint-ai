@@ -26,8 +26,14 @@
  *
  * All I/O goes through a single DI seam (`opts.deps.fetchText`); tests inject
  * fakes and never touch the network. Per-probe errors are swallowed →
- * "unknown": one flaky site must never abort the pass.
+ * "unknown": one flaky site must never abort the pass. A scan-level abort is
+ * the ONE exception: it is rethrown so the pipeline stops instead of probing
+ * the rest of the table against a dead budget.
  */
+
+import { ScanAbortedError } from "../runtime/run-control.ts";
+import { mapPool } from "./concurrency.ts";
+import { dedupePassHandles, scanFetch } from "./net-pass-plumbing.ts";
 
 export type ProbeOutcome = "exists" | "absent" | "unknown";
 
@@ -125,37 +131,37 @@ const BODY_READ_LIMIT = 4096;
 /** Real-network fetchText: manual redirects (3xx → visible status → unknown),
  *  8s hard timeout, ~4KB body cap. Never throws — network failure returns
  *  status 0, which classifies as unknown upstream. */
-async function defaultFetchText(url: string): Promise<{ status: number; body: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml" },
+function defaultFetchText(url: string): Promise<{ status: number; body: string }> {
+  // One probe = one outbound request against the scan budget.
+  return scanFetch(
+    url,
+    {
+      ua: UA,
+      timeoutMs: TIMEOUT_MS,
+      headers: { Accept: "text/html,application/xhtml+xml" },
       redirect: "manual",
-      signal: controller.signal,
-    });
-    let body = "";
-    if (res.body) {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let bytes = 0;
-      while (bytes < BODY_READ_LIMIT) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        body += decoder.decode(value, { stream: true });
-        bytes += value.byteLength;
+      fallback: { status: 0, body: "" },
+    },
+    async (res) => {
+      let body = "";
+      if (res.body) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let bytes = 0;
+        while (bytes < BODY_READ_LIMIT) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          body += decoder.decode(value, { stream: true });
+          bytes += value.byteLength;
+        }
+        body += decoder.decode();
+        await reader.cancel().catch(() => {});
+      } else {
+        body = await res.text();
       }
-      body += decoder.decode();
-      await reader.cancel().catch(() => {});
-    } else {
-      body = await res.text();
-    }
-    return { status: res.status, body: body.slice(0, BODY_READ_LIMIT) };
-  } catch {
-    return { status: 0, body: "" };
-  } finally {
-    clearTimeout(timer);
-  }
+      return { status: res.status, body: body.slice(0, BODY_READ_LIMIT) };
+    },
+  );
 }
 
 /** Conservative classification. "unknown" is always the safe answer:
@@ -184,54 +190,28 @@ export async function runExistenceProbes(
   const maxHandles = opts.maxHandles ?? 3;
   const fetchText = opts.deps?.fetchText ?? defaultFetchText;
 
-  // Dedupe case-insensitively (handles are case-insensitive on every target
-  // platform here), strip a leading @, drop degenerate values.
-  const seen = new Map<string, string>();
-  for (const raw of handles) {
-    const h = raw.replace(/^@/, "").trim();
-    if (h.length < 2) continue;
-    const key = h.toLowerCase();
-    if (!seen.has(key)) seen.set(key, h);
-  }
-  const probeHandles = [...seen.values()].slice(0, maxHandles);
+  const probeHandles = dedupePassHandles(handles, { max: maxHandles, min: 2 });
 
-  // Deterministic task order: handle order (input) × target order (table).
-  // Results are written into a preallocated array by task index so completion
-  // order can never shuffle the output.
-  const tasks: Array<{ handle: string; target: ProbeTarget }> = [];
-  for (const handle of probeHandles) {
-    for (const target of PROBE_TARGETS) tasks.push({ handle, target });
-  }
-  const probes: ExistenceProbeResult["probes"] = new Array(tasks.length);
+  // mapPool keeps at most four probes in flight and returns input order.
+  const tasks = probeHandles.flatMap((handle) => PROBE_TARGETS.map((target) => ({ handle, target })));
 
   onProgress?.(
     `[existence-probe] Probing ${probeHandles.length} handle(s) across ${PROBE_TARGETS.length} platforms...`,
   );
 
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < tasks.length) {
-      const i = next++;
-      const { handle, target } = tasks[i];
-      const url = target.urlFor(handle);
-      // Per-probe resilience: any failure (throw or status 0) → unknown.
-      try {
-        const { status, body } = await fetchText(url);
-        probes[i] = {
-          platform: target.platform,
-          handle,
-          url,
-          outcome: classify(status, body, target),
-          httpStatus: status,
-        };
-      } catch {
-        probes[i] = { platform: target.platform, handle, url, outcome: "unknown", httpStatus: 0 };
-      }
+  const probes = await mapPool(tasks, CONCURRENCY, async ({ handle, target }): Promise<ExistenceProbeResult["probes"][number]> => {
+    const url = target.urlFor(handle);
+    // Per-probe resilience: any failure (throw or status 0) → unknown.
+    try {
+      const { status, body } = await fetchText(url);
+      return { platform: target.platform, handle, url, outcome: classify(status, body, target), httpStatus: status };
+    } catch (err) {
+      // Only a scan abort escapes the pass; every other failure is a safe
+      // "unknown" for this one probe.
+      if (err instanceof ScanAbortedError) throw err;
+      return { platform: target.platform, handle, url, outcome: "unknown", httpStatus: 0 };
     }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, Math.max(tasks.length, 1)) }, () => worker()),
-  );
+  });
 
   const exists = probes.filter((p) => p.outcome === "exists").length;
   onProgress?.(`[existence-probe] Done: ${exists} exists / ${probes.length - exists} absent-or-unknown.`);

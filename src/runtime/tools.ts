@@ -14,6 +14,37 @@ function clamp(n: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, n));
 }
 
+/** Shared parameter schema for the two reddit tools (identical inputs). */
+const REDDIT_PARAMS = {
+	type: "object",
+	properties: {
+		username: { type: "string", description: "Reddit username without u/ prefix" },
+		years: { type: "number", description: "Years to scan back" },
+	},
+	required: ["username"],
+} as const;
+
+/** Deep-fetch a user's history through the module-level cache. Logging is
+ *  optional so the deleted-content tool can stay quiet while reddit_search
+ *  narrates its progress. */
+async function fetchRedditHistory(
+	username: string,
+	years: number,
+	log?: (message: string) => void,
+): Promise<DeepFetchResult> {
+	const key = `${username}:${years}`;
+	const cached = fetchCache.get(key);
+	if (cached) {
+		log?.(`[reddit] Reusing cached fetch for u/${username}`);
+		return cached;
+	}
+	log?.(`[reddit] Deep scan u/${username} (${years} years)`);
+	const result = await fetchUserDeep(username, years, log && ((current, total, label) =>
+		log(`[reddit] ${label} (${current}/${total})`)));
+	fetchCache.set(key, result);
+	return result;
+}
+
 /** Web-only tools (web_search + web_scrape). Shared by the live agent and
  * the deep-analysis synthesis agent so the synthesis step can hunt for the
  * account's cross-platform identities on its own.
@@ -87,25 +118,10 @@ export function buildRuntimeTools(options: {
 		{
 			name: "reddit_search",
 			description: "Fetch Reddit posts and comments for a Reddit account (deep historical scan) to extract identity-relevant signals. Includes thread context for sarcasm/irony detection.",
-			parameters: {
-				type: "object",
-				properties: {
-					username: { type: "string", description: "Reddit username without u/ prefix" },
-					years: { type: "number", description: "Years to scan back" },
-				},
-				required: ["username"],
-			},
+			parameters: { ...REDDIT_PARAMS },
 			execute: async (params: { username: string; years?: number }) => {
 				const years = params.years ?? options.yearsDefault;
-				const key = `${params.username}:${years}`;
-				let result = fetchCache.get(key);
-				if (!result) {
-					log(`[reddit] Deep scan u/${params.username} (${years} years)`);
-					result = await fetchUserDeep(params.username, years, (current, total, label) => log(`[reddit] ${label} (${current}/${total})`));
-					fetchCache.set(key, result);
-				} else {
-					log(`[reddit] Reusing cached fetch for u/${params.username}`);
-				}
+				const result = await fetchRedditHistory(params.username, years, log);
 
 				log(`[reddit] Enriching thread context...`);
 				const enriched = await enrichWithThreadContext(result, 100);
@@ -128,19 +144,10 @@ export function buildRuntimeTools(options: {
 		{
 			name: "reddit_search_deleted",
 			description: "Fetch only deleted/removed Reddit posts and comments. Deleted content is often the most revealing for identity resolution — prioritize it.",
-			parameters: {
-				type: "object",
-				properties: {
-					username: { type: "string", description: "Reddit username without u/ prefix" },
-					years: { type: "number", description: "Years to scan back" },
-				},
-				required: ["username"],
-			},
+			parameters: { ...REDDIT_PARAMS },
 			execute: async (params: { username: string; years?: number }) => {
 				const years = params.years ?? options.yearsDefault;
-				const key = `${params.username}:${years}`;
-				const result = fetchCache.get(key) ?? await fetchUserDeep(params.username, years);
-				fetchCache.set(key, result);
+				const result = await fetchRedditHistory(params.username, years);
 				const enriched = await enrichWithThreadContext(result, 50);
 				const deletedPosts = enriched.posts.filter((p) => p.is_deleted || p.is_removed);
 				const deletedComments = enriched.comments.filter((c) => c.is_deleted || c.is_removed);

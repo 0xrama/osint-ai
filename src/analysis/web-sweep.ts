@@ -48,6 +48,11 @@ import {
 } from "./extract.ts";
 import { generateDriftVariants, groupDriftKeys } from "./handle-drift.ts";
 import { followWebsite } from "./site-follower.ts";
+import { ioConcurrency, mapPool } from "./concurrency.ts";
+import { activeRunControl, combineSignals, ScanAbortedError, throwIfScanAborted } from "../runtime/run-control.ts";
+import { RESERVED_SEED_WORDS, isSeededHandleWord } from "./text-heuristics.ts";
+
+export { RESERVED_SEED_WORDS, isSeededHandleWord };
 
 /** One stale-cross-reference edge: the page at `url` (owned by the bridge
  * owner this entry is keyed under) mentions `target` (the old/known handle).
@@ -72,14 +77,10 @@ export interface BridgeEvidenceEntry {
 export interface CandidateProfile {
   url: string;
   title: string;
-  /** Why this page was selected (where it came from). */
-  reason: string;
   /** True if scraping succeeded. */
   scraped: boolean;
   /** The page owner handle parsed from the URL (e.g. fixturenew for github.com/fixturenew). */
   ownerHandle?: string;
-  /** Snippets from the page text where a known handle appears (bridge evidence). */
-  usernameMentions?: string[];
   /** "search" = found in a search result; "chase" = followed from a scraped page's links. */
   origin?: "search" | "chase";
 }
@@ -124,7 +125,7 @@ export interface WebSweepResult {
  *  client; tests inject deterministic fakes so the scoping invariants can be
  *  asserted without network or global module mocking. */
 export interface WebSweepDeps {
-  search?: (query: string, opts: { limit?: number }) => Promise<FirecrawlSearchResult[]>;
+  search?: (query: string, opts: { limit?: number; scrape?: boolean }) => Promise<FirecrawlSearchResult[]>;
   scrape?: (url: string, opts: { onlyMainContent?: boolean; links?: boolean }) => Promise<ScrapeResult>;
   followSite?: typeof followWebsite;
   redditAbout?: (username: string) => Promise<{ text: string; createdUtc?: number; karma?: number } | null>;
@@ -135,27 +136,36 @@ export function sweepCapable(): boolean {
   return isFirecrawlConfigured();
 }
 
-/** Fixed battery of platform-targeted queries for the audited username.
- * Platform coverage mirrors extract.ts SOCIAL_PATTERNS: every platform the
- * extractor can read identifiers off must also be SEARCHED here, or a hit on
- * that platform never fires and the page is never scraped. */
+/** Profile-root hosts to site:-search. ONE list, deliberately mirroring
+ * extract.ts SOCIAL_PATTERNS: every platform the extractor can read identifiers
+ * off must also be searched, or a hit on that platform never fires and the page
+ * is never scraped. The platform batteries below differ only in how much
+ * narrative query text they add around this skeleton. */
+const SITE_QUERY_HOSTS = [
+  "github.com",
+  "linkedin.com/in",
+  "x.com",
+  "twitter.com",
+  "instagram.com",
+  "t.me",
+  "youtube.com",
+  "gitlab.com",
+  "bsky.app",
+];
+
+/** `site:<host> "<term>"` for every platform in SITE_QUERY_HOSTS. */
+function platformQueries(term: string, extraHosts: string[] = []): string[] {
+  const q = `"${term}"`;
+  return [...SITE_QUERY_HOSTS, ...extraHosts].map((host) => `site:${host} ${q}`);
+}
+
+/** Fixed battery of platform-targeted queries for the audited username. */
 export function buildQueries(username: string): string[] {
-  const q = `"${username}"`;
-  const bare = username;
   return [
-    `site:github.com ${q}`,
-    `site:linkedin.com/in ${q}`,
-    `site:x.com ${q}`,
-    `site:twitter.com ${q}`,
-    `site:instagram.com ${q}`,
-    `site:t.me ${q}`,
-    `site:youtube.com ${q}`,
-    `site:gitlab.com ${q}`,
-    `site:bsky.app ${q}`,
-    `site:news.ycombinator.com ${q}`,
-    `${bare} github OR youtube OR gitlab OR bluesky`,
-    `${bare} infosec OR cybersecurity OR developer`,
-    `${q} portfolio OR resume OR cv OR about`,
+    ...platformQueries(username, ["news.ycombinator.com"]),
+    `${username} github OR youtube OR gitlab OR bluesky`,
+    `${username} infosec OR cybersecurity OR developer`,
+    `"${username}" portfolio OR resume OR cv OR about`,
   ];
 }
 
@@ -165,10 +175,9 @@ export function buildQueries(username: string): string[] {
  * cluster around it. */
 function buildSeedQueries(seed: string, kind: "handle" | "email"): string[] {
   if (kind === "email") return [`"${seed}"`];
-  const q = `"${seed}"`;
   return [
-    `site:github.com ${q}`,
-    `${q} portfolio OR about OR contact OR email`,
+    `site:github.com "${seed}"`,
+    `"${seed}" portfolio OR about OR contact OR email`,
     `${seed} github OR twitter OR instagram OR linkedin OR telegram`,
   ];
 }
@@ -178,18 +187,9 @@ function buildSeedQueries(seed: string, kind: "handle" | "email"): string[] {
  * These are the highest-value search targets: they are the live, active handle
  * and almost certainly have profiles on mainstream platforms. Search broadly. */
 function buildBridgeOwnerQueries(handle: string): string[] {
-  const q = `"${handle}"`;
   return [
-    `site:github.com ${q}`,
-    `site:x.com ${q}`,
-    `site:twitter.com ${q}`,
-    `site:instagram.com ${q}`,
-    `site:linkedin.com/in ${q}`,
-    `site:youtube.com ${q}`,
-    `site:t.me ${q}`,
-    `site:gitlab.com ${q}`,
-    `site:bsky.app ${q}`,
-    `${q} portfolio OR about OR contact OR email`,
+    ...platformQueries(handle),
+    `"${handle}" portfolio OR about OR contact OR email`,
     `${handle} github OR twitter OR instagram OR youtube OR linkedin OR telegram OR tiktok`,
   ];
 }
@@ -206,24 +206,14 @@ function mentionsSeed(
   return haystack.includes(needle);
 }
 
-/** Extract up to N short snippets of `text` surrounding each occurrence of
- * `handle` as a STANDALONE TOKEN (canonical rule: handleTokenSource — `@handle`
- * and `u/handle` count; URL fragments (`/handle/i/`, `id=handle`) and
- * neighbouring handles (`old-handle`, `handle-01`) do not). Only visible,
- * standalone references (badges, inline text, @-mentions) are a stale-badge
- * signal; links to a profile are detected separately, by URL shape. */
-function extractMentions(text: string, handle: string, max = 3): string[] {
-  const re = new RegExp(handleTokenSource(handle), "gi");
-  const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null && out.length < max) {
-    const matchIdx = m.index + m[1].length + (m[2]?.length ?? 0);
-    const start = Math.max(0, matchIdx - 60);
-    const end = Math.min(text.length, matchIdx + handle.length + 60);
-    const snippet = text.slice(start, end).replace(/\s+/g, " ").trim();
-    out.push(start > 0 ? `…${snippet}…` : snippet);
-  }
-  return out;
+/** Snippet around the first standalone mention; profile links are checked separately. */
+function firstMention(text: string, handle: string): string | null {
+  const match = new RegExp(handleTokenSource(handle), "i").exec(text);
+  if (!match) return null;
+  const index = match.index + match[1].length + (match[2]?.length ?? 0);
+  const start = Math.max(0, index - 60);
+  const snippet = text.slice(start, index + handle.length + 60).replace(/\s+/g, " ").trim();
+  return start > 0 ? `…${snippet}…` : snippet;
 }
 
 /**
@@ -306,8 +296,8 @@ function detectBridgesOnPage(
   // their page. That observation already belongs to the linked account lead.
   const visibleText = anchors.reduce((body, a) => body.replaceAll(a.snippet, " "), text);
   for (const h of targets) {
-    const mentions = extractMentions(visibleText, h);
-    if (mentions.length > 0) out.push({ url: pageUrl, snippet: mentions[0], target: h });
+    const snippet = firstMention(visibleText, h);
+    if (snippet !== null) out.push({ url: pageUrl, snippet, target: h });
   }
   for (const ab of anchors) {
     out.push({
@@ -332,29 +322,21 @@ function detectBridgesOnPage(
 /**
  * Merge a page's detected entries into the evidence map — deduped by page +
  * target + kind, so re-checking a page with a grown known-handle set never
- * duplicates an edge — and mirror token-mention snippets into the candidate's
- * `usernameMentions` (capped at 4). Returns the entries actually added.
+ * duplicates an edge.
  */
 function mergeBridgeEvidence(
   bridgeEvidence: Map<string, BridgeEvidenceEntry[]>,
   c: CandidateProfile,
   entries: BridgeEvidenceEntry[],
-): BridgeEvidenceEntry[] {
-  if (!c.ownerHandle || entries.length === 0) return [];
+): void {
+  if (!c.ownerHandle || entries.length === 0) return;
   const key = c.ownerHandle.toLowerCase();
   const existing = bridgeEvidence.get(key) ?? [];
-  const added: BridgeEvidenceEntry[] = [];
   for (const e of entries) {
     if (existing.some((x) => x.url === e.url && x.target === e.target && x.kind === e.kind && x.anchorTarget === e.anchorTarget)) continue;
     existing.push(e);
-    added.push(e);
   }
   bridgeEvidence.set(key, existing);
-  const tokenSnippets = added.filter((e) => !e.kind).map((e) => e.snippet);
-  if (tokenSnippets.length > 0) {
-    c.usernameMentions = [...(c.usernameMentions ?? []), ...tokenSnippets].slice(0, 4);
-  }
-  return added;
 }
 
 /** Link aggregators: pages built purely to enumerate someone's identities.
@@ -379,6 +361,12 @@ const BIG_PLATFORM_RE =
  * youtube deliberately NOT here — it is a real profile platform. */
 const NOISE_HOST_RE =
   /(flipkart|amazon|indiamart|firstsupply|facebook|reddit|steamladder|mudrex|modrinth|coinmarketcap|coingecko|google|bing|duckduckgo|wikipedia|whatsapp|web\.archive)/;
+
+/** Band edges for bridge confidence. The report labels (confidenceLabel) and
+ *  the corroboration layer's tier bonus both read these, so the two can never
+ *  disagree about what "high" bridge confidence means. */
+export const BRIDGE_CONF_RENAME = 0.9;
+export const BRIDGE_CONF_CLEAR = 0.6;
 
 /**
  * Deterministic per-entry bridge strength (0..1). Not all bridges weigh the
@@ -460,32 +448,9 @@ const FREEMAIL_DOMAINS = new Set([
   "mail.com", "qq.com", "163.com", "naver.com", "fastmail.com",
 ]);
 
-/**
- * Words that must never snowball into SEARCH SEEDS. Extracted "handles" like
- * `github` (the org), `download`, `trending_repos` are platform plumbing, not
- * people — and they are POISONOUS twice over: the search battery wastes
- * queries on them, and a seed named "github" then substring-matches the word
- * GitHub on every scraped page, manufacturing fake bridge edges wholesale.
- * Also excluded as mention targets in bridge detection.
- */
-const RESERVED_SEED_WORDS = new Set([
-  "github", "gitlab", "git", "twitter", "x", "instagram", "linkedin", "reddit",
-  "telegram", "youtube", "discord", "twitch", "medium", "substack", "tiktok",
-  "facebook", "threads", "mastodon", "bluesky", "bsky", "snapchat", "pinterest",
-  "download", "downloads", "trending", "trending_repos", "explore", "search",
-  "login", "signup", "signin", "home", "about", "contact", "blog", "docs",
-  "developer", "status", "events", "universe", "help", "support", "settings",
-  "notifications", "new", "org", "orgs", "com", "www", "app", "api", "mail",
-]);
-
 /** Vendor/system mailbox local parts — never identity seeds (abuse@, dmca@,
  * noreply@ … belong to the SITE we scraped, not to the subject). */
 const VENDOR_EMAIL_LOCALPARTS = /^(abuse|dmca|noreply|no-?reply|donotreply|info|support|help|privacy|legal|partners|contact|sales|admin|administrator|webmaster|security|postmaster|marketing|press|media|team|hello|hi|office|mail|billing|trust|safety|copyright|compliance)$/i;
-
-function isSeededHandleWord(handle: string): boolean {
-  const norm = normalizeHandleKey(handle);
-  return norm.length < 3 || RESERVED_SEED_WORDS.has(norm);
-}
 
 function isVendorEmail(email: string): boolean {
   const local = email.split("@")[0] ?? "";
@@ -616,12 +581,16 @@ async function fetchRedditAbout(
   username: string,
 ): Promise<{ text: string; createdUtc?: number; karma?: number } | null> {
   const url = `https://www.reddit.com/user/${encodeURIComponent(username)}/about.json`;
+  // One outbound request against the scan budget (see runtime/run-control.ts).
+  const runControl = activeRunControl();
+  runControl?.acquireOutbound(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
+  const combined = combineSignals(controller.signal, runControl?.signal);
   try {
     const res = await fetch(url, {
       headers: { "User-Agent": SWEEP_UA, Accept: "application/json" },
-      signal: controller.signal,
+      signal: combined.signal,
     });
     if (!res.ok) return null;
     const data = (await res.json() as any)?.data;
@@ -643,9 +612,11 @@ async function fetchRedditAbout(
       createdUtc: Number(data.created_utc) || undefined,
       karma,
     };
-  } catch {
+  } catch (err) {
+    throwIfScanAborted(err);
     return null;
   } finally {
+    combined.dispose();
     clearTimeout(timer);
   }
 }
@@ -682,7 +653,10 @@ async function scrapeCandidate(
 
   // Personal site: the follower's <a href> preservation catches emails that
   // never render as visible text; expand identity sub-pages too.
-  const site = await followSite(url).catch(() => null);
+  const site = await followSite(url).catch((err) => {
+    if (err instanceof ScanAbortedError) throw err;
+    return null;
+  });
   if (site?.text && site.text.trim().length > 80) {
     return { text: site.text, title: url, links: urlsInText(site.text) };
   }
@@ -694,7 +668,8 @@ async function scrapeCandidate(
       title: page.title,
       links: page.links ?? [],
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof ScanAbortedError) throw err;
     return null;
   }
 }
@@ -730,36 +705,46 @@ export async function runDeterministicWebSweep(
   const snowballSeeds: string[] = [];
   let scrapedCount = 0;
 
-  // ── Phase 0: the audited account's own Reddit profile bio ──
-  // (A real fetched page → feeds extraction.)
-  let redditProfile: WebSweepResult["redditProfile"];
-  const about = await doRedditAbout(username);
-  if (about) {
-    redditProfile = about;
-    scrapedPages.push({ source: `https://www.reddit.com/user/${username}`, text: `=== reddit profile u/${username} ===\n${about.text}` });
+  const redditProfile = (await doRedditAbout(username)) ?? undefined;
+  if (redditProfile) {
+    const { text, createdUtc } = redditProfile;
+    scrapedPages.push({ source: `https://www.reddit.com/user/${username}`, text: `=== reddit profile u/${username} ===\n${text}` });
     onProgress?.(
-      `[web-sweep] Reddit profile bio captured (${about.text.length} chars${about.createdUtc ? `, cake day ${new Date(about.createdUtc * 1000).toISOString().slice(0, 10)}` : ""}).`,
+      `[web-sweep] Reddit profile bio captured (${text.length} chars${createdUtc ? `, cake day ${new Date(createdUtc * 1000).toISOString().slice(0, 10)}` : ""}).`,
     );
   }
 
-  /** Search-round: fire queries for a seed, collect candidates mentioning it. */
+  /** Search-round: fire queries for a seed, collect candidates mentioning it.
+   *
+   * Queries are independent, so they run through the shared pool rather than
+   * one at a time; the candidate pass below still runs in QUERY ORDER so the
+   * candidate map (and therefore scrape order, extraction order and report
+   * ordering) is deterministic regardless of which response landed first. */
   async function runSearchRound(seed: string, queries: string[]): Promise<void> {
-    for (const query of queries) {
-      queriesFired.push(query);
-      let results: Awaited<ReturnType<typeof searchWeb>> = [];
+    const settled = await mapPool(queries, ioConcurrency(), async (query) => {
       try {
-        results = await doSearch(query, { limit: 5 });
+        // scrape:false — the sweep reads only title/description/url and
+        // scrapes the survivors itself. Asking Firecrawl's /search to also
+        // render+scrape five pages per query paid for ~425 page renders a run
+        // whose markdown was then discarded. The LLM's web_search tool keeps
+        // the previews, so the flag is per-call.
+        return await doSearch(query, { limit: 5, scrape: false });
       } catch (err: any) {
+        if (err instanceof ScanAbortedError) throw err;
         onProgress?.(`[web-sweep] search failed (${query}): ${err?.message ?? err}`);
-        continue;
+        return [] as Awaited<ReturnType<typeof searchWeb>>;
       }
-      for (const r of results) {
+    });
+
+    for (let i = 0; i < queries.length; i++) {
+      queriesFired.push(queries[i]);
+      for (const r of settled[i]) {
         // Count search results for reporting, but do NOT store the snippet
         // text — snippets are not read pages and must not feed extraction.
-        if (r?.url) searchResultsSeen++;
+        if (!r?.url) continue;
+        searchResultsSeen++;
         const norm = r.url.replace(/\/$/, "");
         if (
-          r.url &&
           mentionsSeed(r.title, r.description, r.url, seed) &&
           worthScraping(r.url) &&
           !candidateMap.has(r.url) &&
@@ -768,7 +753,6 @@ export async function runDeterministicWebSweep(
           candidateMap.set(norm, {
             url: norm,
             title: r.title,
-            reason: `mentions "${seed}" (search)`,
             scraped: false,
             origin: "search",
           });
@@ -777,65 +761,87 @@ export async function runDeterministicWebSweep(
     }
   }
 
-  /** Scrape pending candidates + their chased links until the budget is spent. */
+  /**
+   * Scrape pending candidates + their chased links until the budget is spent.
+   *
+   * Batch shape: claim up to the remaining budget synchronously (so the count
+   * is exact despite concurrency), fetch the batch through the pool, then run
+   * the bridge/link-chase bookkeeping for the batch IN INPUT ORDER. Fetching is
+   * where the wall clock was — 25 serial scrapes at 5–15 s each — while the
+   * bookkeeping is pure and must stay ordered for deterministic output.
+   */
   async function scrapeWithBudget(roundSeeds: string[]): Promise<void> {
     // Known handles for generalized bridge detection: the audited username plus
     // every seed that drove a round. A page owned by handle C mentioning any of
     // these is a stale cross-reference edge in the identity graph.
     const knownHandles = [username, ...roundSeeds];
+    const limit = ioConcurrency();
 
-    const scrapeOne = async (c: CandidateProfile): Promise<void> => {
-      if (c.scraped || scrapedCount >= maxScrapes) return;
-      scrapedCount++;
-      c.scraped = true;
-      const page = await scrapeCandidate(c.url, doScrape, doFollowSite);
-      if (!page) return;
-      scrapedPages.push({ source: c.url, text: page.text });
-      c.ownerHandle = profileRootHandle(c.url) ?? undefined;
-
-      // Bridge edges against ALL known handles (not just the audited one):
-      // token mentions, anchor-rename links and profile links.
-      if (c.ownerHandle) {
-        mergeBridgeEvidence(
-          bridgeEvidence,
-          c,
-          detectBridgesOnPage(c.url, page.text, c.ownerHandle, knownHandles),
-        );
+    const claim = (queue: Iterable<CandidateProfile>): CandidateProfile[] => {
+      const batch: CandidateProfile[] = [];
+      for (const c of queue) {
+        if (scrapedCount >= maxScrapes) break;
+        if (c.scraped) continue;
+        c.scraped = true;
+        scrapedCount++;
+        batch.push(c);
       }
+      return batch;
+    };
 
-      // Link chase (primaries only — no recursive crawling). Aggregator pages
-      // and personal domains linked from a profile are the owner's own
-      // identity directory.
-      if (c.origin !== "chase") {
-        const chase = chaseableLinks(page.links, (u) => {
-          const n = u.replace(/\/$/, "");
-          return candidateMap.has(n) || candidateMap.has(u) || chaseQueue.some((x) => x.url === n);
-        });
-        for (const u of chase) {
-          chaseQueue.push({
-            url: u,
-            title: "(followed from page links)",
-            reason: `linked from ${c.url}`,
-            scraped: false,
-            origin: "chase",
+    const fetchOne = async (c: CandidateProfile) => {
+      try {
+        return await scrapeCandidate(c.url, doScrape, doFollowSite);
+      } catch (err: any) {
+        if (err instanceof ScanAbortedError) throw err;
+        onProgress?.(`[web-sweep] scrape failed (${c.url}): ${err?.message ?? err}`);
+        return null;
+      }
+    };
+
+    const runBatch = async (batch: CandidateProfile[]): Promise<void> => {
+      const pages = await mapPool(batch, limit, fetchOne);
+      for (let i = 0; i < batch.length; i++) {
+        const c = batch[i];
+        const page = pages[i];
+        if (!page) continue;
+        scrapedPages.push({ source: c.url, text: page.text });
+        c.ownerHandle = profileRootHandle(c.url) ?? undefined;
+
+        // Bridge edges against ALL known handles (not just the audited one):
+        // token mentions, anchor-rename links and profile links.
+        if (c.ownerHandle) {
+          mergeBridgeEvidence(
+            bridgeEvidence,
+            c,
+            detectBridgesOnPage(c.url, page.text, c.ownerHandle, knownHandles),
+          );
+        }
+
+        // Link chase (primaries only — no recursive crawling). Aggregator pages
+        // and personal domains linked from a profile are the owner's own
+        // identity directory.
+        if (c.origin !== "chase") {
+          const chase = chaseableLinks(page.links, (u) => {
+            const n = u.replace(/\/$/, "");
+            return candidateMap.has(n) || candidateMap.has(u) || chaseQueue.some((x) => x.url === n);
           });
+          for (const u of chase) {
+            chaseQueue.push({
+              url: u,
+              title: "(followed from page links)",
+              scraped: false,
+              origin: "chase",
+            });
+          }
         }
       }
     };
 
-    for (const c of candidateMap.values()) {
-      if (c.origin === "chase") continue;
-      await scrapeOne(c).catch((err: any) =>
-        onProgress?.(`[web-sweep] scrape failed (${c.url}): ${err?.message ?? err}`),
-      );
-    }
-    // Drain the chase queue within the remaining budget.
-    let idx = 0;
-    while (idx < chaseQueue.length && scrapedCount < maxScrapes) {
-      const c = chaseQueue[idx++];
-      if (c.scraped) continue;
-      await scrapeOne(c).catch(() => undefined);
-    }
+    await runBatch(claim(candidateMap.values()));
+    // One chase batch is enough: only primary pages can enqueue links.
+    const chased = scrapedCount < maxScrapes ? claim(chaseQueue) : [];
+    if (chased.length) await runBatch(chased);
   }
 
   /** Pages whose scrape failed get consumed silently; chase items also live in
@@ -846,7 +852,7 @@ export async function runDeterministicWebSweep(
   const round1 = buildQueries(username);
   onProgress?.(`[web-sweep] Round 1: ${round1.length} platform-targeted searches for "${username}"...`);
   await runSearchRound(username, round1);
-  onProgress?.(`[web-sweep] Scraping candidates (budget ${maxScrapes}, ${[...candidateMap.values()].length} found so far)...`);
+  onProgress?.(`[web-sweep] Scraping candidates (budget ${maxScrapes}, ${candidateMap.size} found so far)...`);
   const seededHandles = new Set([normalizeHandleKey(username)]);
   await scrapeWithBudget([]);
 
@@ -909,11 +915,11 @@ export async function runDeterministicWebSweep(
       onProgress?.(
         `[web-sweep] 🔑 Bridge owner handles discovered (candidate links; verify ownership): [${bridgeOwnerSeeds.join(", ")}]`,
       );
-      const before = new Set(candidateMap.keys());
+      const before = candidateMap.size;
       for (const seed of bridgeOwnerSeeds) {
         await runSearchRound(seed, buildBridgeOwnerQueries(seed));
       }
-      const fresh = [...candidateMap.keys()].filter((k) => !before.has(k)).length;
+      const fresh = candidateMap.size - before;
       if (fresh > 0) onProgress?.(`[web-sweep] Bridge-owner search found ${fresh} new candidate(s).`);
     }
 
@@ -922,29 +928,14 @@ export async function runDeterministicWebSweep(
       onProgress?.(
         `[web-sweep] Round 2 (snowball): ${bridgeOwnerSeeds.length} bridge-owner(s) + ${newHandleSeeds.length} handle seed(s) [${newHandleSeeds.join(", ")}]${emailSeeds.length > 0 ? ` + ${emailSeeds.length} email seed(s)` : ""}${driftSeeds.length > 0 ? ` + ${driftSeeds.length} drift-variant seed(s) [${driftSeeds.join(", ")}]` : ""}...`,
       );
-      const before = new Set(candidateMap.keys());
-      for (const seed of newHandleSeeds) {
-        await runSearchRound(seed, buildSeedQueries(seed, "handle"));
+      const before = candidateMap.size;
+      for (const [kind, seeds] of [["handle", newHandleSeeds], ["email", emailSeeds], ["handle", driftSeeds]] as const) {
+        for (const seed of seeds) await runSearchRound(seed, buildSeedQueries(seed, kind));
       }
-      for (const email of emailSeeds) {
-        await runSearchRound(email, buildSeedQueries(email, "email"));
-      }
-      // Drift-variant queries flow through runSearchRound like any other
-      // seed — no extra scrape budget, they only add candidates + mention
-      // targets (finalKnown below picks them up via snowballSeeds).
-      for (const seed of driftSeeds) {
-        await runSearchRound(seed, buildSeedQueries(seed, "handle"));
-      }
-      const fresh = [...candidateMap.keys()].filter((k) => !before.has(k)).length;
+      const fresh = candidateMap.size - before;
       if (fresh > 0) onProgress?.(`[web-sweep] Snowball found ${fresh} new candidate(s).`);
-      for (const s of newHandleSeeds) seededHandles.add(normalizeHandleKey(s));
-      // Bridge targets: the audited username + bridge owners + every handle
-      // seed (hygiene-filtered — reserved words never become mention targets).
-      await scrapeWithBudget([
-        username,
-        ...bridgeOwnerSeeds,
-        ...newHandleSeeds.filter((s) => !isSeededHandleWord(s)),
-      ]);
+      // scrapeWithBudget adds the audited username to these vetted targets.
+      await scrapeWithBudget([...bridgeOwnerSeeds, ...newHandleSeeds]);
     }
 
     // Custom-domain emails: each non-free-mail domain is a site the person
@@ -1022,9 +1013,7 @@ export async function runDeterministicWebSweep(
     candidates,
     identifiers,
     identifierSources,
-    bridgeEvidence: Object.fromEntries(
-      [...bridgeEvidence.entries()].map(([k, v]) => [k, v]),
-    ),
+    bridgeEvidence: Object.fromEntries(bridgeEvidence),
     bridgeOwnerHandles,
     snowballSeeds,
     redditProfile,
@@ -1076,10 +1065,6 @@ export interface RankedHandle {
    * plus digit/letter drift merged in from sibling clusters: fixtureveil /
    * fixtureve1l) */
   variants: string[];
-  /** digit/letter drift spellings merged into this cluster from other
-   * separator-normalized buckets (empty when none were merged) — the sweep's
-   * round-2 seeding uses these as query seeds. */
-  driftVariants?: string[];
   platforms: string[];
   urls: string[];
   /** number of distinct platforms this handle string appears on */
@@ -1179,8 +1164,6 @@ export function rankHandles(
         if (!primary.ranked.variants.includes(v)) primary.ranked.variants.push(v);
         // Record the merged spelling as a drift variant (it survived the
         // separator-normalized split, so it IS a drift spelling of the primary).
-        if (!primary.ranked.driftVariants) primary.ranked.driftVariants = [];
-        if (!primary.ranked.driftVariants.includes(v)) primary.ranked.driftVariants.push(v);
       }
       // rawKeys must carry the drift spellings so bridgeEvidence (keyed by
       // raw lowercase handle) attaches to the MERGED cluster, not the ghost.
@@ -1340,9 +1323,9 @@ export function renderWebSweepBlock(result: WebSweepResult): string {
 }
 
 /** Confidence band for display: HIGH ≥ 0.9, MEDIUM ≥ 0.6, LOW < 0.6. */
-function confidenceLabel(confidence: number): "HIGH" | "MEDIUM" | "LOW" {
-  if (confidence >= 0.9) return "HIGH";
-  if (confidence >= 0.6) return "MEDIUM";
+export function confidenceLabel(confidence: number): "HIGH" | "MEDIUM" | "LOW" {
+  if (confidence >= BRIDGE_CONF_RENAME) return "HIGH";
+  if (confidence >= BRIDGE_CONF_CLEAR) return "MEDIUM";
   return "LOW";
 }
 

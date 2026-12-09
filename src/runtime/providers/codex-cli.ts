@@ -30,15 +30,13 @@ function readSandbox(): CodexSandbox {
 
 export class CodexCliClient extends CliClientBase {
   readonly label = "codex-cli";
-  readonly model: string;
-  private readonly bin: string;
-  private readonly timeoutMs: number;
 
-  constructor(model: string) {
-    super();
-    this.bin = env("CODEX_CLI_BIN", "").trim() || "codex";
-    this.model = model;
-    this.timeoutMs = readTimeoutMs("CODEX_CLI_TIMEOUT_MS");
+  constructor(model = "(codex-cli default)") {
+    super({
+      model,
+      bin: env("CODEX_CLI_BIN", "").trim() || "codex",
+      timeoutMs: readTimeoutMs("CODEX_CLI_TIMEOUT_MS"),
+    });
   }
 
   /** Run `codex exec` once and return the final assistant message from stdout. */

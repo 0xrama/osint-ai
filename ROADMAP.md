@@ -63,11 +63,20 @@ and the deterministic age estimate.
 
 9. **Eval fusion metric** — score per-fixture recall of identity *edges*
    (corpus disclosure ↔ cluster ↔ GitHub identity), not just identifier
-   lists; fit `calibrateConfidence`'s constants against `expectedRisk`
-   across fixtures. The suite has 12 fixtures — bump the count assertion in
-   `src/eval/eval.test.ts` whenever you add one.
-10. **Run-over-run leak diff** — "new identifiers since the last audit" is
-    the self-doxx killer feature; blocked on the Milestone 2 provenance
-    placeholders in `evidence.ts` (`contentHash`, `retrievedAt`).
+   lists. `expectedRisk` is now a live gate (`scoreRisk` → `riskAccuracy`,
+   reported per fixture and aggregated) and the first measurement is **0.58**:
+   every disagreement is the ladder landing one rung *below* the fixture's
+   expectation, i.e. those fixtures expect evidence the offline run omits.
+   Two jobs follow: decide whether the ladder is too conservative or the
+   expectations were written aspirationally, then fit `calibrateConfidence`'s
+   constants against it — that gate is also what makes the constant-lock
+   assertions in `corroboration.test.ts` safe to retune. The suite has 12
+   fixtures — bump the count assertion in `src/eval/eval.test.ts` whenever you
+   add one.
+10. **Run-over-run leak diff** — "new identifiers since the last audit" is the
+    self-doxx killer feature. The old note said it was blocked on
+    `contentHash`/`retrievedAt` in `evidence.ts`; those fields never had a
+    consumer and are gone, so nothing blocks it — it needs a persisted
+    per-run identifier snapshot plus a diff against it.
 11. **Report polish** — collapse the sweep's single-platform tier into a
     `<details>` block; add ETA / per-phase progress timing to status output.

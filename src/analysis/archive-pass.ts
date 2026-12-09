@@ -20,10 +20,18 @@
  *
  * All I/O goes through one DI seam (`opts.deps.fetchJson`); tests inject
  * fakes and never touch the network. Per-query errors are swallowed — the
- * Wayback API is famously flaky and must never abort a run. Snapshots are
- * LEADS: an archived capture may predate a rename or reclaim, so the handle
- * in an old snapshot may have belonged to someone else entirely.
+ * Wayback API is famously flaky and must never abort a run (a scan-level
+ * abort is the one exception: it is rethrown so the pipeline stops). Swallowed
+ * is not the same as ignored, though: the result counts answered vs unanswered
+ * queries so coverage can report a fully-erroring pass as `failed` instead of
+ * "checked — nothing found" (see coverage.ts).
+ * Snapshots are LEADS: an archived capture may predate a rename or reclaim,
+ * so the handle in an old snapshot may have belonged to someone else entirely.
  */
+
+import { ScanAbortedError } from "../runtime/run-control.ts";
+import { ioConcurrency, mapPool } from "./concurrency.ts";
+import { dedupePassHandles, scanFetch } from "./net-pass-plumbing.ts";
 
 export interface ArchiveSnapshot {
   /** Canonical CDX URL key (e.g. "twitter.com/handle/"). */
@@ -38,6 +46,13 @@ export interface ArchiveSnapshot {
 
 export interface ArchivePassResult {
   snapshots: ArchiveSnapshot[];
+  /** CDX queries attempted (handles × profile-URL patterns). */
+  queriesAttempted: number;
+  /** Queries that came back with a usable CDX response (possibly containing
+   *  zero captures). `queriesAttempted - queriesSucceeded` is the number of
+   *  URLs whose archive history is UNKNOWN — an unanswered query is not
+   *  evidence that a profile was never archived. */
+  queriesSucceeded: number;
 }
 
 /** Profile-URL patterns worth archive lookups. Ordered highest-signal first
@@ -68,26 +83,16 @@ function cdxUrl(pattern: string): string {
 
 const UA = "osint-ai/2.0 (research; archive pass)";
 const TIMEOUT_MS = 10_000;
-const POLITE_DELAY_MS = 250;
 const MAX_HANDLES_DEFAULT = 2;
 
 /** Real-network fetchJson: 10s hard timeout, never throws (null on failure —
  *  swallowed upstream as "no snapshots for this query"). */
-async function defaultFetchJson(url: string): Promise<any> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(url, { headers: { "User-Agent": UA }, signal: controller.signal });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+function defaultFetchJson(url: string): Promise<any> {
+  // One CDX query = one outbound request against the scan budget.
+  return scanFetch(url, { ua: UA, timeoutMs: TIMEOUT_MS, fallback: null }, (res) =>
+    res.ok ? res.json() : Promise.resolve(null),
+  );
 }
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** CDX JSON is an array of arrays: row 0 is the header
  *  ["url","timestamp","original","mimetype","statuscode","digest","length"].
@@ -119,59 +124,63 @@ function mergeRows(json: any, into: Map<string, ArchiveSnapshot>): void {
 }
 
 /**
- * Query the Wayback CDX API for each handle's profile-URL patterns.
- * `subjectCreatedUtc` (unix seconds — the subject's Reddit cake day) is NOT
- * used here; it annotates in the renderers, flagging snapshots whose first
- * capture predates the account: possible pre-rename or defunct profiles.
+ * Query the Wayback CDX API for each handle's profile-URL patterns. The
+ * subject's cake day is not an input: the renderers annotate snapshots whose
+ * first capture predates the account (possible pre-rename/defunct profiles)
+ * from the sweep's profile read, which the caller owns.
  */
 export async function runArchivePass(
   handles: string[],
   opts: {
     maxHandles?: number;
-    subjectCreatedUtc?: number;
     deps?: ArchivePassDeps;
   } = {},
   onProgress?: (msg: string) => void,
 ): Promise<ArchivePassResult> {
   const maxHandles = opts.maxHandles ?? MAX_HANDLES_DEFAULT;
-  const injected = opts.deps?.fetchJson;
-  const fetchJson = injected ?? defaultFetchJson;
+  const fetchJson = opts.deps?.fetchJson ?? defaultFetchJson;
 
-  const seen = new Map<string, string>();
-  for (const raw of handles) {
-    const h = raw.replace(/^@/, "").trim();
-    if (h.length < 2) continue;
-    const key = h.toLowerCase();
-    if (!seen.has(key)) seen.set(key, h);
-  }
-  const archiveHandles = [...seen.values()].slice(0, maxHandles);
+  const archiveHandles = dedupePassHandles(handles, { max: maxHandles, min: 2 });
 
   onProgress?.(
     `[archive-pass] Querying Wayback CDX for ${archiveHandles.length} handle(s) × ${profilePatterns("x").length} platforms...`,
   );
 
-  const byUrl = new Map<string, ArchiveSnapshot>();
-  for (const handle of archiveHandles) {
-    for (const pattern of profilePatterns(handle)) {
-      // Per-query resilience: the CDX API wobbles constantly — a failed
-      // query just means "no data for this URL", never an abort.
-      try {
-        const json = await fetchJson(cdxUrl(pattern));
-        mergeRows(json, byUrl);
-      } catch {
-        // swallowed: this pattern contributes nothing
-      }
-      // Politeness only on the real network path — injected fakes (tests)
-      // run instantly.
-      if (!injected) await sleep(POLITE_DELAY_MS);
+  // Every (handle, platform-pattern) query is independent, so they run through
+  // the pool instead of one at a time. Responses are merged in the original
+  // query order afterwards so the snapshot list (and the rendered report) stays
+  // deterministic no matter which response landed first.
+  const patterns = archiveHandles.flatMap((handle) => profilePatterns(handle));
+  const responses = await mapPool(patterns, ioConcurrency(3), async (pattern) => {
+    // Per-query resilience: the CDX API wobbles constantly — a failed
+    // query just means "no data for this URL", never an abort. It is still
+    // reported (as an unanswered query) so coverage can say the URL was not
+    // checked instead of implying the archive has nothing.
+    try {
+      const json = await fetchJson(cdxUrl(pattern));
+      // `null`/`undefined` is the network layer's "this query failed" signal
+      // (see defaultFetchJson); a successful CDX call is always an array.
+      return json === null || json === undefined ? null : json;
+    } catch (err) {
+      if (err instanceof ScanAbortedError) throw err;
+      return null; // this pattern contributes nothing
     }
+  });
+
+  const byUrl = new Map<string, ArchiveSnapshot>();
+  let succeeded = 0;
+  for (const json of responses) {
+    if (json === null || json === undefined) continue;
+    succeeded++;
+    mergeRows(json, byUrl);
   }
 
   const snapshots = [...byUrl.values()];
   onProgress?.(
-    `[archive-pass] Done: ${snapshots.length} archived profile URL(s) with 200-status captures.`,
+    `[archive-pass] Done: ${snapshots.length} archived profile URL(s) with 200-status captures ` +
+      `(${succeeded}/${patterns.length} CDX queries answered).`,
   );
-  return { snapshots };
+  return { snapshots, queriesAttempted: patterns.length, queriesSucceeded: succeeded };
 }
 
 /** YYYYMMDDhhmmss CDX stamp → unix ms (UTC), for cake-day comparison. */

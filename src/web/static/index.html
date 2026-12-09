@@ -219,7 +219,22 @@
 								</label>
 								<div class="toggle-row">
 									<label class="toggle"><input name="web" type="checkbox" checked /><span>Web</span></label>
+									<label class="toggle"><input name="twitter" type="checkbox" /><span>Twitter</span></label>
 									<label class="toggle"><input name="json" type="checkbox" /><span>JSON</span></label>
+								</div>
+								<div class="limit-row">
+									<label class="field narrow">
+										<span>Deadline (min)</span>
+										<input name="deadlineMinutes" type="number" min="1" max="2880" placeholder="60" />
+									</label>
+									<label class="field narrow">
+										<span>Max web requests</span>
+										<input name="maxOutboundRequests" type="number" min="10" max="100000" placeholder="500" />
+									</label>
+									<label class="field narrow">
+										<span>Max LLM calls</span>
+										<input name="maxLlmCalls" type="number" min="3" max="10000" placeholder="120" />
+									</label>
 								</div>
 								<button class="submit-button" type="submit">
 									<span>Initiate Sweep</span>
@@ -231,7 +246,10 @@
 						<section class="panel live-panel">
 							<div class="panel-head">
 								<h2>Live Telemetry</h2>
-								<span id="liveStatus" class="stamp idle">idle</span>
+								<div class="panel-head-actions">
+									<button id="cancelScanButton" class="text-button" type="button" hidden>Stop scan</button>
+									<span id="liveStatus" class="stamp idle">idle</span>
+								</div>
 							</div>
 							<div id="liveLog" class="log"></div>
 						</section>
