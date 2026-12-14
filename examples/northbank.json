@@ -1,0 +1,345 @@
+{
+  "code": "NB-042",
+  "title": "Northbank signal loss",
+  "date": "2026-12-14",
+  "label": "Fictional case",
+  "summary": "Buoy 07 went 26 minutes between live packets. The relay outage overlaps only part of that gap. The cause remains open.",
+  "citations": [
+    "e0",
+    "e3"
+  ],
+  "coverage": "Seven excerpts from six sources cover 08:55–09:23 UTC. Clock synchronization and backfill completeness were not checked.",
+  "methodology": "Compare recorded times in UTC. Priority reflects the impact on the incident timeline. Packet excerpts overlap at row 418.",
+  "evidence": [
+    {
+      "id": "e0",
+      "time": "2026-12-14T08:57:00Z",
+      "name": "Packet log",
+      "quote": "Last packet received from Buoy 07 at 08:57. Next packet at 09:23.",
+      "source": "Gateway export · rows 417–418"
+    },
+    {
+      "id": "e1",
+      "time": "2026-12-14T08:58:00Z",
+      "name": "Battery record",
+      "quote": "Buoy 07 reports 94% charge. Local storage continues through 09:23.",
+      "source": "Device archive · block 31"
+    },
+    {
+      "id": "e2",
+      "time": "2026-12-14T08:55:00Z",
+      "name": "Work order 18",
+      "quote": "Northbank Lab field team scheduled to restart Harbor relay between 09:00 and 09:15.",
+      "source": "Maintenance register · WO-18"
+    },
+    {
+      "id": "e3",
+      "time": "2026-12-14T09:02:00Z",
+      "name": "Relay monitor",
+      "quote": "Harbor relay unreachable since 09:02. Connectivity restored at 09:19.",
+      "source": "Monitor export · event 72"
+    },
+    {
+      "id": "e4",
+      "time": "2026-12-14T09:04:00Z",
+      "name": "Shift log",
+      "quote": "Field team confirms restart command sent to Harbor relay at 09:04.",
+      "source": "Operator journal · line 12"
+    },
+    {
+      "id": "e5",
+      "time": "2026-12-14T09:16:00Z",
+      "name": "Status bulletin",
+      "quote": "@northbank_ops | Northbank Lab: Buoy 07 feed restored as of 09:15.",
+      "source": "Public bulletin · update 3"
+    },
+    {
+      "id": "e6",
+      "time": "2026-12-14T09:23:00Z",
+      "name": "Packet log",
+      "quote": "Buoy 07 live transmission resumed. Backfill pending.",
+      "source": "Gateway export · row 418"
+    }
+  ],
+  "entities": [
+    {
+      "id": "n0",
+      "name": "Signal loss",
+      "type": "Incident",
+      "x": 474,
+      "y": 172
+    },
+    {
+      "id": "n1",
+      "name": "Buoy 07",
+      "type": "System",
+      "x": 290,
+      "y": 119
+    },
+    {
+      "id": "n2",
+      "name": "Harbor relay",
+      "type": "System",
+      "x": 680,
+      "y": 121
+    },
+    {
+      "id": "n3",
+      "name": "Packet log",
+      "type": "Source",
+      "x": 134,
+      "y": 59
+    },
+    {
+      "id": "n4",
+      "name": "Battery record",
+      "type": "Source",
+      "x": 147,
+      "y": 208
+    },
+    {
+      "id": "n5",
+      "name": "Northbank Lab",
+      "type": "Organization",
+      "x": 362,
+      "y": 283
+    },
+    {
+      "id": "n6",
+      "name": "@northbank_ops",
+      "type": "Account",
+      "x": 558,
+      "y": 300
+    },
+    {
+      "id": "n7",
+      "name": "Shift log",
+      "type": "Source",
+      "x": 818,
+      "y": 52
+    },
+    {
+      "id": "n8",
+      "name": "Status bulletin",
+      "type": "Source",
+      "x": 788,
+      "y": 271
+    },
+    {
+      "id": "n9",
+      "name": "Work order 18",
+      "type": "Source",
+      "x": 501,
+      "y": 46
+    },
+    {
+      "id": "n10",
+      "name": "Relay monitor",
+      "type": "Source",
+      "x": 874,
+      "y": 159
+    },
+    {
+      "id": "n11",
+      "name": "Field team",
+      "type": "Organization",
+      "x": 224,
+      "y": 303
+    }
+  ],
+  "relationships": [
+    {
+      "id": "r0",
+      "a": "n0",
+      "b": "n1",
+      "why": "The gateway recorded a gap in transmissions from Buoy 07.",
+      "status": "documented",
+      "refs": [
+        "e0",
+        "e6"
+      ]
+    },
+    {
+      "id": "r1",
+      "a": "n0",
+      "b": "n2",
+      "why": "Relay downtime overlaps the gap but starts five minutes later. A shared cause remains unconfirmed.",
+      "status": "open",
+      "refs": [
+        "e0",
+        "e3"
+      ]
+    },
+    {
+      "id": "r2",
+      "a": "n1",
+      "b": "n3",
+      "why": "The gateway logged packets from this buoy.",
+      "status": "documented",
+      "refs": [
+        "e0"
+      ]
+    },
+    {
+      "id": "r3",
+      "a": "n1",
+      "b": "n4",
+      "why": "The battery record shows continued local storage.",
+      "status": "documented",
+      "refs": [
+        "e1"
+      ]
+    },
+    {
+      "id": "r4",
+      "a": "n5",
+      "b": "n9",
+      "why": "The work order names Northbank Lab.",
+      "status": "documented",
+      "refs": [
+        "e2"
+      ]
+    },
+    {
+      "id": "r5",
+      "a": "n9",
+      "b": "n2",
+      "why": "The order schedules a relay restart.",
+      "status": "documented",
+      "refs": [
+        "e2"
+      ]
+    },
+    {
+      "id": "r6",
+      "a": "n2",
+      "b": "n7",
+      "why": "An operator recorded the restart command.",
+      "status": "documented",
+      "refs": [
+        "e4"
+      ]
+    },
+    {
+      "id": "r7",
+      "a": "n2",
+      "b": "n10",
+      "why": "The monitor measured relay downtime.",
+      "status": "documented",
+      "refs": [
+        "e3"
+      ]
+    },
+    {
+      "id": "r8",
+      "a": "n6",
+      "b": "n8",
+      "why": "The bulletin displays this publishing handle.",
+      "status": "documented",
+      "refs": [
+        "e5"
+      ]
+    },
+    {
+      "id": "r9",
+      "a": "n5",
+      "b": "n6",
+      "why": "The bulletin labels the account as Northbank Lab. Control of the account was not independently verified.",
+      "status": "open",
+      "refs": [
+        "e5"
+      ]
+    },
+    {
+      "id": "r10",
+      "a": "n0",
+      "b": "n8",
+      "why": "The reported restoration precedes the first observed live packet by eight minutes.",
+      "status": "conflict",
+      "refs": [
+        "e5",
+        "e6"
+      ]
+    },
+    {
+      "id": "r11",
+      "a": "n11",
+      "b": "n5",
+      "why": "The work order lists the field team under Northbank Lab.",
+      "status": "documented",
+      "refs": [
+        "e2"
+      ]
+    },
+    {
+      "id": "r12",
+      "a": "n11",
+      "b": "n9",
+      "why": "The team was assigned the scheduled work.",
+      "status": "documented",
+      "refs": [
+        "e2"
+      ]
+    },
+    {
+      "id": "r13",
+      "a": "n1",
+      "b": "n8",
+      "why": "The bulletin names Buoy 07.",
+      "status": "documented",
+      "refs": [
+        "e5"
+      ]
+    },
+    {
+      "id": "r14",
+      "a": "n9",
+      "b": "n7",
+      "why": "The recorded command falls within the scheduled interval.",
+      "status": "documented",
+      "refs": [
+        "e2",
+        "e4"
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "id": "f0",
+      "name": "Restoration time disputed",
+      "why": "The bulletin reports recovery at 09:15. The gateway records the first live packet at 09:23.",
+      "limit": "The bulletin may refer to a different recovery milestone. Obtain the publishing notes before treating either time as definitive.",
+      "refs": [
+        "e5",
+        "e6"
+      ],
+      "edge": "r10",
+      "priority": "High"
+    },
+    {
+      "id": "f1",
+      "name": "Restart alone cannot explain the full gap",
+      "why": "The last packet predates the restart command by seven minutes.",
+      "limit": "The monitor also detected downtime before the command. The records do not establish what triggered the outage.",
+      "refs": [
+        "e0",
+        "e3",
+        "e4"
+      ],
+      "edge": "r1",
+      "priority": "High"
+    },
+    {
+      "id": "f2",
+      "name": "Local recording continued",
+      "why": "The device recorded data during the transmission gap.",
+      "limit": "The archive indicates continued storage, but the completeness of the backfill is unknown.",
+      "refs": [
+        "e1",
+        "e6"
+      ],
+      "edge": "r3",
+      "priority": "Medium"
+    }
+  ]
+}

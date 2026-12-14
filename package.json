@@ -1,0 +1,22 @@
+{
+  "name": "osint-ai",
+  "private": true,
+  "scripts": {
+    "import": "bun scripts/import.ts",
+    "validate": "bun scripts/validate.ts",
+    "report": "bun scripts/report.ts",
+    "typecheck": "tsc --noEmit",
+    "download": "bun scripts/download.ts",
+    "test": "bun test --isolate",
+    "search": "bun scripts/search.ts",
+    "include": "bun scripts/include.ts",
+    "benchmark": "bun scripts/benchmark.ts"
+  },
+  "dependencies": {
+    "zod": "4"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "5"
+  }
+}
