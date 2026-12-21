@@ -18,6 +18,18 @@ Use TypeScript for repeatable processing. Read `runs/RUN/coverage.json` and the 
 3. Save the review in case.json. Keep progress, queries, reviewed IDs and remaining gaps in coverage so another agent can resume. Scores prioritize reading order only. Cite stable IDs, never search positions. Separate reported claims from conclusions.
 4. Re-run import on append-only files to index new lines. If an earlier byte changed, start a new run. The selected case does not refresh automatically. Inspect new records with search and include.
 
+## Check external identity links
+
+Use this when the owner asks whether a pseudonymous account can be tied to a known public identity, or when public context may corroborate an archive finding.
+
+- Treat the archive as primary evidence. External pages are leads until verified. Keep unverified accounts out of case.json evidence; record them in coverage or separate notes with confidence and contradictions.
+- Search public sources for the exact handle, close variants, distinctive phrases and topics. Read profiles, bios, links, display names, commit authors, README and commit history, linked domains and follow relationships. Use targeted site searches such as site:github.com and site:reddit.com, and use the browser when a page needs rendering.
+- A shared handle is not proof of identity. Handles are reused, sold or renamed. Look for independent bridges: an explicit cross-link, documented handle history, a matching display name or commit author, a shared domain, site or infrastructure, or follow relationships. A single bridge is a lead. State the combination and contradictions before concluding.
+- Separate owner-provided context from verified evidence. The owner's own identifiers may be used to test linkability in a personal audit, but do not reidentify or expose third parties or publish unverified personal data.
+- Record false positives and contradictions, such as the same handle on another platform, different account IDs or emails, or missing mutual follows. Do not force a match.
+- Use Arctic Shift or PullPush to check archive gaps, removed posts and profile metadata when available. Report API failures and missing streams. Check the Reddit profile page for display name, account age and linked socials.
+- When a conclusion depends on external evidence, cite the public source and distinguish it from archive evidence. Never claim an identity match stronger than the evidence. Keep personal identifiers out of committed instruction files.
+
 ## Choose the workflow
 
 Read the applicable file directly, even if the host has no skill discovery.
