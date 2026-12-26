@@ -9,6 +9,7 @@
     "download": "bun scripts/download.ts",
     "test": "bun test --isolate",
     "search": "bun scripts/search.ts",
+    "scan": "bun scripts/scan.ts",
     "include": "bun scripts/include.ts",
     "benchmark": "bun scripts/benchmark.ts"
   },

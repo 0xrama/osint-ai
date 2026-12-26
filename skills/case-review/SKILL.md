@@ -15,11 +15,12 @@ Build an answerable investigation, not a collection of interesting excerpts. Kee
 
 Ranked results are leads, not a representative sample or a credibility score. Combine these passes and keep the queries and pages reviewed in coverage:
 
-1. Run `bun run search RUN :conflicts` first. Include every relevant version with `bun run include RUN ID1 ID2`, compare them side by side and count repeated captures of the same Reddit origin once.
+1. Run `bun run search RUN :conflicts-summary` to size disputed origins, then `bun run search RUN :conflicts` first. Include every relevant version with `bun run include RUN ID1 ID2`, compare them side by side and count repeated captures of the same Reddit origin once.
 2. Page through `bun run search RUN` for high-value leads, then `bun run search RUN :all PAGE` to inspect filtered items and older material. Sample early, middle and late periods; do not equate the first page with the archive.
-3. Search each important person, account, place, organization and event using aliases, misspellings and domain synonyms. Search one term or exact phrase at a time; add dates, URLs and distinctive nouns when useful.
+3. Search each important person, account, place, organization and event using aliases, misspellings and domain synonyms. Plain queries are exact phrases; use `--fts` for prefix or boolean expressions and add `after:YYYY-MM-DD`, `before:YYYY-MM-DD` or `sub:NAME` filters when useful.
 4. Run contradiction-oriented passes for corrections, denials, updates, uncertainty and alternative explanations. Follow names, links and event references found in strong records back into the index.
-5. Include the full text of every cited record with `bun run include RUN ID [ID ...]`. Search previews are only the first 240 characters and are not sufficient support for a finding.
+5. Run `bun run scan RUN` for a bounded inventory of emails and cross-platform handles. Treat it as a lead list, not evidence; search or include the returned IDs before citing them.
+6. Include the full text of every cited record with `bun run include RUN ID [ID ...]`. Search previews are bounded snippets and are not sufficient support for a finding.
 
 Use a small claim matrix during review: claim, supporting IDs, contradicting IDs, source origin, event time, publication time and alternative readings. A useful stopping point is completion of the planned source, time and query strata—not saturation of one preferred explanation. If records remain unreviewed, say which ones and why.
 

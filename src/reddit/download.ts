@@ -14,6 +14,7 @@
 
 import { activeRunControl, combineSignals, sleepUnlessAborted, throwIfScanAborted } from "../runtime/run-control.ts";
 import { ioConcurrency, mapPool } from "../analysis/concurrency.ts";
+import { createInterface } from "node:readline";
 import * as fs from "node:fs/promises";
 import * as fsCallback from "node:fs";
 import * as path from "node:path";
@@ -24,6 +25,7 @@ const UA = "osint-ai-downloader/1.0";
 
 type WriteStream = fsCallback.WriteStream;
 const createWriteStream = fsCallback.createWriteStream;
+const createReadStream = fsCallback.createReadStream;
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -105,6 +107,109 @@ function sourceLabel(source: DownloadSource): string {
 	return source === "arctic-shift" ? "Arctic Shift" : "PullPush";
 }
 
+type RedditRecord = { id?: unknown; created_utc?: unknown; [key: string]: unknown };
+
+function extractPage(data: unknown): RedditRecord[] {
+	if (!data || typeof data !== "object" || !("data" in data)) return [];
+	const rows = data.data;
+	return Array.isArray(rows)
+		? rows.filter((row): row is RedditRecord => Boolean(row) && typeof row === "object")
+		: [];
+}
+
+/** Drop already-seen IDs and items outside the requested time window. */
+function filterItems(
+	raw: RedditRecord[],
+	ctx: { seenIds: Set<string>; startMs: number; endMs: number | null },
+): RedditRecord[] {
+	return raw.filter((item) => {
+		const id = item.id == null ? "" : String(item.id);
+		const ts = Number(item.created_utc ?? 0) * 1000;
+		if (id && ctx.seenIds.has(id)) return false;
+		if (ts < ctx.startMs) return false;
+		if (ctx.endMs && ts > ctx.endMs) return false;
+		if (id) ctx.seenIds.add(id);
+		return true;
+	});
+}
+
+/** Remove a partially written final JSONL line left by an interrupted run. */
+async function repairTrailingLine(file: string): Promise<void> {
+	const stat = await fs.stat(file).catch(() => null);
+	if (!stat?.size) return;
+	const handle = await fs.open(file, "r");
+	try {
+		const last = Buffer.alloc(1);
+		await handle.read(last, 0, 1, stat.size - 1);
+		if (last[0] === 0x0a) return;
+		let position = stat.size;
+		let newline = -1;
+		const chunkSize = 64 * 1024;
+		while (position > 0 && newline < 0) {
+			const start = Math.max(0, position - chunkSize);
+			const buffer = Buffer.alloc(position - start);
+			await handle.read(buffer, 0, buffer.length, start);
+			const index = buffer.lastIndexOf(0x0a);
+			if (index >= 0) newline = start + index;
+			position = start;
+		}
+		const tailStart = newline + 1;
+		const tail = Buffer.alloc(stat.size - tailStart);
+		if (tail.length) await handle.read(tail, 0, tail.length, tailStart);
+		let valid = false;
+		try {
+			JSON.parse(tail.toString("utf8").trim());
+			valid = true;
+		} catch {
+			valid = false;
+		}
+		if (valid) await fs.appendFile(file, "\n");
+		else await fs.truncate(file, tailStart);
+	} finally {
+		await handle.close();
+	}
+}
+
+interface ExistingPartsSummary {
+	totalBytes: number;
+	totalItems: number;
+	lastTimestamp: number | null;
+}
+
+/** Seed dedup IDs and totals from every existing part without loading whole files. */
+async function scanExistingParts(
+	dir: string,
+	files: string[],
+	lastFile: string,
+	seenIds: Set<string>,
+): Promise<ExistingPartsSummary> {
+	let totalBytes = 0;
+	let totalItems = 0;
+	let lastTimestamp: number | null = null;
+	for (const file of files) {
+		const filePath = path.join(dir, file);
+		const size = (await fs.stat(filePath).catch(() => ({ size: 0 }))).size;
+		totalBytes += size;
+		const lines = createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
+		for await (const line of lines) {
+			if (!line.trim()) continue;
+			totalItems++;
+			try {
+				const parsed: unknown = JSON.parse(line);
+				if (!parsed || typeof parsed !== "object") continue;
+				if ("id" in parsed && parsed.id != null) seenIds.add(String(parsed.id));
+				if (file === lastFile && "created_utc" in parsed && parsed.created_utc != null) {
+					const ts = Number(parsed.created_utc);
+					if (Number.isFinite(ts)) lastTimestamp = ts;
+				}
+			} catch {
+				// Earlier malformed lines are left for the importer to report.
+			}
+		}
+	}
+	return { totalBytes, totalItems, lastTimestamp };
+}
+
 // ── Find user / earliest activity ─────────────────────────────────────────
 
 async function resolveEntityInfo(
@@ -184,17 +289,10 @@ async function resolveEntityInfoWithFallback(
 interface StreamProvider {
 	/** Full search URL for one page starting at `afterSec` (bounded by `beforeSec`). */
 	buildUrl(entity: EntityInfo, dataType: "posts" | "comments", afterSec: number, beforeSec: number | null): string;
-	/** Split one response into the raw page and the items that should be written. */
-	extractItems(
-		data: any,
-		ctx: { seenIds: Set<string>; startMs: number; endMs: number | null },
-	): { raw: any[]; write: any[] };
 	maxConsecutiveErrors: number;
 	backoffMs(consecutive: number): number;
 	/** Pacing after a page: "stop" ends the stream, a number sleeps that long, 0 continues. */
 	pace(rawCount: number): "stop" | number;
-	/** Collect every id from resume lines (PullPush needs them to dedup overlapping pages). */
-	resumeCollectIds?: boolean;
 }
 
 const arcticStreamProvider: StreamProvider = {
@@ -203,10 +301,6 @@ const arcticStreamProvider: StreamProvider = {
 		url += `&limit=auto&sort=asc&after=${afterSec}&meta-app=download-tool`;
 		if (beforeSec !== null) url += `&before=${beforeSec}`;
 		return url;
-	},
-	extractItems: (data) => {
-		const raw: any[] = data?.data ?? [];
-		return { raw, write: raw };
 	},
 	maxConsecutiveErrors: 3,
 	backoffMs: (n) => Math.min(2000 * Math.pow(2, n), 30_000),
@@ -221,23 +315,9 @@ const pullpushStreamProvider: StreamProvider = {
 		if (beforeSec !== null) url += `&before=${beforeSec}`;
 		return url;
 	},
-	extractItems: (data, { seenIds, startMs, endMs }) => {
-		const raw: any[] = Array.isArray(data?.data) ? data.data : [];
-		const write = raw.filter((item) => {
-			const id = String(item?.id ?? "");
-			const ts = Number(item?.created_utc ?? 0) * 1000;
-			if (!id || seenIds.has(id)) return false;
-			if (ts < startMs) return false;
-			if (endMs && ts > endMs) return false;
-			seenIds.add(id);
-			return true;
-		});
-		return { raw, write };
-	},
 	maxConsecutiveErrors: 5,
 	backoffMs: (n) => Math.min(2500 * Math.pow(2, n), 45_000),
 	pace: (rawCount) => (rawCount < 100 ? "stop" : 750 + Math.random() * 750),
-	resumeCollectIds: true,
 };
 
 /**
@@ -271,6 +351,15 @@ async function downloadStreamImpl(
 			if (f.startsWith(baseName) && f.endsWith(".jsonl")) existingFiles.push(f);
 		}
 		existingFiles.sort();
+		// A provider that returned no rows can leave an empty part behind;
+		// reuse the same part name on the fallback instead of skipping it.
+		for (let index = existingFiles.length - 1; index >= 0; index--) {
+			const filePath = path.join(outputDir, existingFiles[index]);
+			const size = (await fs.stat(filePath).catch(() => ({ size: 0 }))).size;
+			if (size > 0) continue;
+			await fs.rm(filePath, { force: true }).catch(() => {});
+			existingFiles.splice(index, 1);
+		}
 	}
 
 	let currentTimestamp = startMs;
@@ -285,47 +374,29 @@ async function downloadStreamImpl(
 	if (resume && existingFiles.length > 0) {
 		const lastFile = existingFiles[existingFiles.length - 1];
 		const lastFilePath = path.join(outputDir, lastFile);
+		await repairTrailingLine(lastFilePath);
+		const summary = await scanExistingParts(outputDir, existingFiles, lastFile, seenIds);
+		totalBytes = summary.totalBytes;
+		totalItems = summary.totalItems;
 		const lastFileSize = (await fs.stat(lastFilePath).catch(() => ({ size: 0 }))).size;
 
-		try {
-			const content = await fs.readFile(lastFilePath, "utf-8");
-			const lines = content.trim().split("\n").filter(Boolean);
-			if (provider.resumeCollectIds) {
-				for (const line of lines) {
-					try {
-						const parsed = JSON.parse(line);
-						if (parsed?.id) seenIds.add(String(parsed.id));
-					} catch {
-						// ignore malformed resume lines
-					}
-				}
-			}
-			if (lines.length > 0) {
-				const lastLine = JSON.parse(lines[lines.length - 1]);
-				const lastTs = lastLine.created_utc;
-				if (lastTs) {
-					currentTimestamp = Math.max(currentTimestamp, lastTs * 1000 + 1000);
-					currentFileIndex = existingFiles.length - 1;
-					currentFileBytes = lastFileSize;
-					totalBytes = lastFileSize;
-					totalItems = lines.length;
-					currentFilePath = lastFilePath;
+		if (summary.lastTimestamp !== null) {
+			// Resume at the last written second; dedup skips the boundary item.
+			currentTimestamp = Math.max(startMs, summary.lastTimestamp * 1000);
+			currentFileIndex = existingFiles.length - 1;
+			currentFileBytes = lastFileSize;
+			currentFilePath = lastFilePath;
 
-					if (lastFileSize >= maxFileSize * 1024 * 1024) {
-						// last part is full — start a fresh one on the next write
-						currentFileIndex = existingFiles.length;
-						currentFileBytes = 0;
-						currentFilePath = "";
-					} else {
-						currentFileStream = createWriteStream(lastFilePath, { flags: "a" });
-					}
-				}
+			if (lastFileSize >= maxFileSize * 1024 * 1024) {
+				// last part is full — start a fresh one on the next write
+				currentFileIndex = existingFiles.length;
+				currentFileBytes = 0;
+				currentFilePath = "";
+			} else {
+				currentFileStream = createWriteStream(lastFilePath, { flags: "a" });
 			}
-		} catch {
-			currentTimestamp = startMs;
-			currentFileIndex = 0;
-			totalBytes = 0;
-			totalItems = 0;
+		} else {
+			currentFileIndex = existingFiles.length;
 		}
 	}
 
@@ -343,7 +414,7 @@ async function downloadStreamImpl(
 			currentFileStream = createWriteStream(currentFilePath, { flags: exists ? "a" : "w" });
 		}
 
-		let data: any;
+		let data: unknown;
 		try {
 			const afterSec = Math.floor(currentTimestamp / 1000);
 			const beforeSec = endMs ? Math.floor(endMs / 1000) : null;
@@ -361,11 +432,12 @@ async function downloadStreamImpl(
 			continue;
 		}
 
-		const { raw, write } = provider.extractItems(data, { seenIds, startMs, endMs });
+		const raw = extractPage(data);
 		if (raw.length === 0) break;
+		const write = filterItems(raw, { seenIds, startMs, endMs });
 
 		if (write.length > 0) {
-			const lines = write.map((item: any) => JSON.stringify(item)).join("\n") + "\n";
+			const lines = write.map((item) => JSON.stringify(item)).join("\n") + "\n";
 			const encoded = new TextEncoder().encode(lines);
 			currentFileStream.write(encoded);
 			currentFileBytes += encoded.length;
@@ -378,7 +450,7 @@ async function downloadStreamImpl(
 				currentFile: path.basename(currentFilePath),
 				currentFileSize: currentFileBytes,
 				totalSize: totalBytes,
-				currentTimestamp: write[write.length - 1]?.created_utc ?? 0,
+				currentTimestamp: Number(write[write.length - 1]?.created_utc ?? 0),
 				isDone: false,
 			});
 
@@ -389,13 +461,15 @@ async function downloadStreamImpl(
 		}
 
 		const lastItem = raw[raw.length - 1];
-		let nextTs: number;
-		if (lastItem?.created_utc) {
-			nextTs = Math.max(lastItem.created_utc, Math.floor(currentTimestamp / 1000) + 1) * 1000;
+		const lastTs = Number(lastItem?.created_utc ?? 0);
+		const cursorSec = Math.floor(currentTimestamp / 1000);
+		if (write.length > 0 && lastTs >= cursorSec) {
+			// Stay on the boundary second so same-second items are not skipped;
+			// the shared dedup set drops the item already written.
+			currentTimestamp = lastTs * 1000;
 		} else {
-			nextTs = currentTimestamp + 1000;
+			currentTimestamp = (Math.max(lastTs, cursorSec) + 1) * 1000;
 		}
-		currentTimestamp = nextTs;
 
 		const pacing = provider.pace(raw.length);
 		if (pacing === "stop") break;

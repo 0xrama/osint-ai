@@ -108,6 +108,69 @@ describe("downloadUser", () => {
 		expect(messages.some((m) => m.includes("falling back to PullPush"))).toBe(true);
 	});
 
+	test("Arctic pagination dedups the inclusive boundary item", async () => {
+		const dir = await tmpDir();
+		routeFetch([
+			[ARCTIC_MIN, () => ({ data: "2020-01-01" })],
+			[ARCTIC_POSTS, (url) => {
+				const after = Number(new URL(url).searchParams.get("after"));
+				if (after <= 1600000000) {
+					return { data: [{ id: "dup", created_utc: 1600000000 }, { id: "new", created_utc: 1600000100 }] };
+				}
+				if (after <= 1600000100) return { data: [{ id: "new", created_utc: 1600000100 }] };
+				return { data: [] };
+			}],
+		]);
+
+		await downloadUser("exampledl", { dir, comments: false });
+
+		const file = path.join(dir, "u_exampledl_posts_part01.jsonl");
+		const lines = (await fs.readFile(file, "utf-8")).trim().split("\n").map((line) => JSON.parse(line));
+		expect(lines.map((line) => line.id)).toEqual(["dup", "new"]);
+	});
+
+	test("multi-part resume totals include every existing part", async () => {
+		const dir = await tmpDir();
+		const part1 = path.join(dir, "u_exampledl_posts_part01.jsonl");
+		const part2 = path.join(dir, "u_exampledl_posts_part02.jsonl");
+		await fs.writeFile(part1, `${JSON.stringify({ id: "old1", created_utc: 1600000000 })}\n`);
+		await fs.writeFile(part2, `${JSON.stringify({ id: "old2", created_utc: 1600000001 })}\n`);
+
+		routeFetch([
+			[ARCTIC_MIN, () => ({ data: "2020-01-01" })],
+			[ARCTIC_POSTS, (url) => {
+				const after = Number(new URL(url).searchParams.get("after"));
+				return after <= 1600000100 ? { data: [{ id: "new", created_utc: 1600000100 }] } : { data: [] };
+			}],
+		]);
+
+		const messages: string[] = [];
+		await downloadUser("exampledl", { dir, comments: false }, (message) => messages.push(message));
+
+		const lines = (await fs.readFile(part2, "utf-8")).trim().split("\n").map((line) => JSON.parse(line));
+		expect(lines.map((line) => line.id)).toEqual(["old2", "new"]);
+		expect(messages.some((message) => message.includes("3 post(s)"))).toBe(true);
+	});
+
+	test("resume repairs a truncated final JSONL line before appending", async () => {
+		const dir = await tmpDir();
+		const file = path.join(dir, "u_exampledl_posts_part01.jsonl");
+		await fs.writeFile(file, `${JSON.stringify({ id: "old", created_utc: 1600000000 })}\n{"id":"partial"`);
+
+		routeFetch([
+			[ARCTIC_MIN, () => ({ data: "2020-01-01" })],
+			[ARCTIC_POSTS, (url) => {
+				const after = Number(new URL(url).searchParams.get("after"));
+				return after <= 1600000100 ? { data: [{ id: "new", created_utc: 1600000100 }] } : { data: [] };
+			}],
+		]);
+
+		await downloadUser("exampledl", { dir, comments: false });
+
+		const lines = (await fs.readFile(file, "utf-8")).trim().split("\n").map((line) => JSON.parse(line));
+		expect(lines.map((line) => line.id)).toEqual(["old", "new"]);
+	});
+
 	test("a budget stop propagates as ScanAbortedError, not silent empty data", async () => {
 		const dir = await tmpDir();
 		routeFetch([[ARCTIC_MIN, () => ({ data: "2020-01-01" })]]);

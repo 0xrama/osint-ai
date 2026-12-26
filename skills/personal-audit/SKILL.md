@@ -13,9 +13,9 @@ Assess what an observer could learn from the archive, then prioritize practical 
 
 ## 2. Run disclosure and linkage passes
 
-Use one term or exact phrase per search and include the full records behind any finding with `bun run include RUN ID [ID ...]`. Search previews are only the first 240 characters. Keep queries, reviewed pages and IDs in coverage so the audit can resume.
+Use one term or exact phrase per search and include the full records behind any finding with `bun run include RUN ID [ID ...]`. Plain queries are exact phrases; `--fts` accepts prefix or boolean expressions, and `after:`/`before:`/`sub:` filter by date or subreddit. Search previews are bounded snippets. Keep queries, reviewed pages and IDs in coverage so the audit can resume.
 
-1. **Direct identifiers:** names, usernames, email addresses, phone numbers, precise addresses, employers, schools, identification numbers and links to other accounts.
+1. **Direct identifiers:** start with `bun run scan RUN` for a bounded lead inventory of emails and cross-platform handles, then search or include the returned IDs. Treat scan output as leads, not evidence. Also check names, usernames, phone numbers, precise addresses, employers, schools, identification numbers and links to other accounts.
 2. **Quasi-identifiers:** age or birthday, neighborhood, commute, job title, schedule, family composition, vehicle, hobbies and rare life events. Individually vague details can become identifying in combination.
 3. **First-person context:** search phrases and variants around "I", "my", "I live", "I work", "near", "today" and relevant place or organization names. Distinguish the owner's experience from quotations, jokes and discussion of other people.
 4. **Sensitive disclosures:** health, finances, relationships, sexuality, religion, politics, legal issues, immigration, victimization and other information whose exposure could cause harm. Include third-party disclosures only when necessary to explain the risk.
